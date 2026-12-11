@@ -20,11 +20,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use carbide_host_support::agent_config::AgentConfig;
 use carbide_instrument::testing::{capture_logs, capture_logs_async};
+use prost::Message;
 use rpc::carbide_tls_client::CarbideClientConfig;
 use rpc::forge;
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -54,7 +56,7 @@ enum ReservationResponse {
 }
 
 struct FetchState {
-    requests: mpsc::Sender<Instant>,
+    requests: mpsc::Sender<(Instant, forge::ManagedHostNetworkConfigRequest)>,
     request_count: AtomicUsize,
     failed_requests: Vec<usize>,
     invalid_metadata_requests: Vec<usize>,
@@ -99,9 +101,11 @@ fn config_fetch_waits_after_success_failure_and_slow_response() {
                 reader.net_conf_read().unwrap().managed_host_config_version,
                 "initial"
             );
-            let first = request_times
+            let (first, request) = request_times
                 .try_recv()
                 .expect("initial fetch completed before new returned");
+            // Core must learn this binary's rendering capability before the first status report.
+            assert!(request.supports_vpc_route_targets);
 
             // The next RPC fails. It still waits after startup and leaves the last
             // successful configuration available until a later fetch recovers.
@@ -622,11 +626,14 @@ fn failed_initial_metadata_conversion_retries_once_before_periodic_waits() {
     assert!(failure_gap.unwrap().as_secs_f64() >= delay);
 }
 
-async fn next_request(requests: &mut mpsc::Receiver<Instant>) -> Instant {
+async fn next_request(
+    requests: &mut mpsc::Receiver<(Instant, forge::ManagedHostNetworkConfigRequest)>,
+) -> Instant {
     tokio::time::timeout(Duration::from_secs(10), requests.recv())
         .await
         .expect("config fetch did not resume")
         .expect("request observer closed")
+        .0
 }
 
 async fn run_server(state: Arc<FetchState>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -678,9 +685,21 @@ fn fetcher_source(address: SocketAddr) -> LinuxConfigSource {
 }
 
 #[allow(deprecated)]
-async fn fetch_config(State(state): State<Arc<FetchState>>) -> axum::response::Response {
+async fn fetch_config(
+    State(state): State<Arc<FetchState>>,
+    body: Bytes,
+) -> axum::response::Response {
+    let request = forge::ManagedHostNetworkConfigRequest::decode(
+        body.get(5..)
+            .expect("gRPC request contains a message header"),
+    )
+    .expect("network config request decodes");
     let count = state.request_count.fetch_add(1, Ordering::Relaxed) + 1;
-    state.requests.send(Instant::now()).await.unwrap();
+    state
+        .requests
+        .send((Instant::now(), request))
+        .await
+        .unwrap();
     let reservation_response = if let Some(responses) = &state.reservation_responses {
         Some(
             responses
@@ -764,6 +783,7 @@ async fn fetch_config(State(state): State<Arc<FetchState>>) -> axum::response::R
             }],
         });
         response.service_interfaces = vec![forge::ManagedHostServiceInterfaceConfig {
+            vpc_route_targets: None,
             service_id: "10000000-0000-0000-0000-000000000001".to_string(),
             attachment_id: Some(rpc::common::Uuid {
                 value: "20000000-0000-0000-0000-000000000001".to_string(),

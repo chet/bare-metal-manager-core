@@ -370,6 +370,7 @@ pub(super) fn host_id(mh: &TestManagedHost) -> StableHostMachineId {
 pub(super) fn fnn_config() -> CarbideConfig {
     let mut config = default_config::get();
     config.fnn = Some(FnnConfig {
+        allow_provider_route_target_replacement: false,
         admin_vpc: None,
         common_internal_route_target: None,
         additional_route_target_imports: vec![],

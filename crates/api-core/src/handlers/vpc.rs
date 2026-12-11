@@ -325,7 +325,7 @@ async fn create_vpc(
 
     let completion = async {
         if let Some(value) = allocation.value() {
-            vni::validate(*value, allocation.route_target_policy())?;
+            vni::validate_value(*value)?;
         }
         let mut txn = if matches!(&creation, VpcCreation::Configured(_)) {
             // Bound the name-lock wait on PostgreSQL even if shutdown drops
@@ -334,6 +334,8 @@ async fn create_vpc(
         } else {
             api.txn_begin().await?
         };
+        // Serialize effective route-target checks with profile and peering changes.
+        db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
         db::vpc::creation::lock(&mut txn, id).await?;
         db::vpc::creation::begin(&mut txn, id, &new_vpc.tenant_organization_id).await?;
         if let VpcCreation::Configured(new_vpc) = &creation {
@@ -378,6 +380,7 @@ async fn create_vpc(
                 )?
             }
         };
+        crate::vpc_route_targets::validate_routing(api, &mut txn, &[id]).await?;
         db::vpc::creation::complete(&mut txn, id).await?;
         txn.commit().await?;
         Ok::<_, CarbideError>(Some(response))
@@ -592,7 +595,10 @@ pub(crate) async fn update(
     })?;
     let candidate_nsg = find_vpc_update_nsg(&mut txn, &observed_vpc, &vpc_update, false).await?;
     let observed_policy = VpcPolicyUpdate::from_request(api, &observed_vpc, &vpc_update)?;
-    let overlap_locked = observed_policy.needs_overlap_check();
+    // A contraction can remove a replacement policy's last shared import/export
+    // target, so every routing override participates in the same admission lock.
+    let overlap_locked =
+        observed_policy.needs_overlap_check() || vpc_update.routing_profile_overrides.is_some();
     if overlap_locked {
         db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
     }
@@ -681,6 +687,9 @@ pub(crate) async fn update(
     } else {
         EffectiveProfileErrorPolicy::OmitRetained
     };
+    if vpc_update.routing_profile_overrides.is_some() {
+        crate::vpc_route_targets::validate_routing(api, &mut txn, &[vpc.id]).await?;
+    }
     let private_dns_zone = find_private_dns_zone(&mut txn, vpc.id).await?;
     let rpc_vpc = vpc_to_rpc(
         vpc,
@@ -950,7 +959,7 @@ pub(crate) async fn change_routing_profile(
         if let Some(allocation) = &allocation
             && let Some(value) = allocation.value()
         {
-            vni::validate(*value, allocation.route_target_policy())?;
+            vni::validate_value(*value)?;
         }
         let allocation = &allocation;
         let change = &change;
@@ -999,6 +1008,7 @@ pub(crate) async fn change_routing_profile(
                 })?;
             let updated =
                 db::vpc::change_routing_profile(change, &mut txn, destination_vni).await?;
+            crate::vpc_route_targets::validate_routing(api, &mut txn, &[updated.id]).await?;
             let allocations = find_vpc_vni_allocations(api, &mut txn, &updated).await?;
             let state = vpc_routing_state(updated, allocations)?;
             txn.commit().await?;
@@ -1072,9 +1082,7 @@ async fn routing_change_admission<'a>(
         }
         _ => false,
     };
-    if needs_overlap_check {
-        db::tenant_prefix_overlap::lock_checks(txn).await?;
-    }
+    db::tenant_prefix_overlap::lock_checks(txn).await?;
     let vpc = db::vpc::find_by_with_lock(
         txn.as_mut(),
         ObjectColumnFilter::One(vpc::IdColumn, &change.id),
@@ -1590,9 +1598,7 @@ pub(crate) async fn update_virtualization(
             updater.network_virtualization_type,
         )
     });
-    if needs_overlap_check {
-        db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
-    }
+    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
 
     // Serialize this transition with VpcPrefix creation. A tenant-managed
     // SitePrefix can be attached only to FNN, so the VPC must remain FNN for
@@ -1703,6 +1709,7 @@ pub(crate) async fn update_virtualization(
             .await?;
     }
 
+    crate::vpc_route_targets::validate_routing(api, &mut txn, &[updater.id]).await?;
     txn.commit().await?;
 
     Ok(Response::new(rpc::VpcUpdateVirtualizationResult {}))
@@ -2391,6 +2398,7 @@ mod tests {
 
     fn fnn_with_profiles(profiles: &[(&str, FnnRoutingProfileConfig)]) -> FnnConfig {
         FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],

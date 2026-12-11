@@ -410,6 +410,7 @@ pub fn machine_snapshot_pg_json(machine_id: impl MachineIdSubtypeTrait) -> Machi
             MachineNetworkStatusObservation {
                 machine_id,
                 agent_version: Some("1.4.2".to_string()),
+                supports_vpc_route_targets: false,
                 observed_at: fixture_time(1900),
                 network_config_version: Some(config_version(3)),
                 client_certificate_expiry: Some(1_781_536_000),

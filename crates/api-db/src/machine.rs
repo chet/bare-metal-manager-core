@@ -5458,6 +5458,7 @@ mod test {
             network_status_observation: Some(MachineNetworkStatusObservation {
                 machine_id: dpu_id,
                 agent_version: Some("status-inputs-test".to_string()),
+                supports_vpc_route_targets: false,
                 observed_at,
                 network_config_version: Some("V6-T1722000000000000".parse()?),
                 client_certificate_expiry: None,
@@ -7215,6 +7216,7 @@ mod test {
         let observation = model::machine::network::MachineNetworkStatusObservation {
             machine_id: dpu_id,
             agent_version: Some("v2026.10".to_string()),
+            supports_vpc_route_targets: false,
             observed_at: chrono::Utc::now(),
             network_config_version: None,
             client_certificate_expiry: None,
@@ -7910,6 +7912,7 @@ mod test {
             let observation = MachineNetworkStatusObservation {
                 machine_id,
                 agent_version: Some(case.scenario.to_string()),
+                supports_vpc_route_targets: false,
                 observed_at: case.observed_at,
                 network_config_version: None,
                 client_certificate_expiry: None,
@@ -7967,6 +7970,7 @@ mod test {
         let initial = MachineNetworkStatusObservation {
             machine_id,
             agent_version: Some("initial-agent".to_string()),
+            supports_vpc_route_targets: false,
             observed_at,
             network_config_version: None,
             client_certificate_expiry: None,
@@ -7987,6 +7991,7 @@ mod test {
         let newer = MachineNetworkStatusObservation {
             machine_id,
             agent_version: Some("newer-agent".to_string()),
+            supports_vpc_route_targets: false,
             observed_at: observed_at + Duration::seconds(1),
             network_config_version: None,
             client_certificate_expiry: None,

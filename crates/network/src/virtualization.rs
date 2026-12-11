@@ -24,8 +24,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod route_targets;
 pub use route_targets::{
-    ExportPrefixMatchType, PrefixRouteTargetConfig, PrefixRouteTargetConfigError,
-    RouteTargetContributions, RouteTargets,
+    ExportPrefixMatchType, GeneratedRouteTargets, PrefixRouteTargetConfig,
+    PrefixRouteTargetConfigError, RouteTargetContributions, RouteTargets,
 };
 
 /// DEFAULT_NETWORK_VIRTUALIZATION_TYPE is what to default to if the Cloud API

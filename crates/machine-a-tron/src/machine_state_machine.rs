@@ -1285,7 +1285,10 @@ impl MachineStateMachine {
         let network_config = match self
             .app_context
             .carbide_api_client
-            .get_managed_host_network_config(DpuMachineId::try_from(machine_id)?)
+            .get_managed_host_network_config(rpc::forge::ManagedHostNetworkConfigRequest {
+                dpu_machine_id: Some(DpuMachineId::try_from(machine_id)?),
+                ..Default::default()
+            })
             .await
         {
             Ok(config) => config,

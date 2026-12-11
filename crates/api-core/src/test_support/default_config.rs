@@ -132,6 +132,7 @@ pub fn fully_populated() -> CarbideConfig {
         }),
         ib_config: Some(carbide_ib_fabric::config::IBFabricConfig::default()),
         fnn: Some(FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],

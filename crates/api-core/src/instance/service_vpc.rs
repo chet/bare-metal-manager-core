@@ -255,6 +255,20 @@ pub(crate) async fn allocate_for_instance(
     validate_active_fnn_vpcs(txn, all_vpc_ids).await?;
 
     let vpc_ids = service_vpc_ids.into_iter().collect::<Vec<_>>();
+    // Service interfaces can target a secondary DPU independently of the host
+    // interfaces. Check each selected DPU before reserving its service prefix.
+    for vpc in db::vpc::find_by(
+        &mut *txn,
+        ObjectColumnFilter::List(db::vpc::IdColumn, &vpc_ids),
+    )
+    .await?
+    {
+        if crate::vpc_route_targets::requires_capability(api, txn, &vpc).await? {
+            for intent in intents.iter().filter(|intent| intent.vpc_id == vpc.id) {
+                super::require_vpc_route_target_capability(host, intent.dpu_id, vpc.id)?;
+            }
+        }
+    }
     let prefix_candidates = db::vpc_prefix::find_allocation_candidates(txn.as_mut(), &vpc_ids)
         .await?
         .into_iter()

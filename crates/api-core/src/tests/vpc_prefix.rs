@@ -171,6 +171,7 @@ fn tenant_prefix_overlap_overrides(site_gate_enabled: bool) -> TestEnvOverrides 
     config.site_fabric_prefixes = vec!["10.0.0.0/8".parse().unwrap()];
 
     let mut overrides = TestEnvOverrides::with_config(config).with_fnn_config(Some(FnnConfig {
+        allow_provider_route_target_replacement: false,
         admin_vpc: None,
         common_internal_route_target: None,
         additional_route_target_imports: vec![],

@@ -268,6 +268,7 @@ impl TestEnvOverrides {
     pub(in crate::tests) fn with_fnn_config(mut self, fnn_config: Option<FnnConfig>) -> Self {
         self.fnn_config = fnn_config.or_else(|| {
             Some(FnnConfig {
+                allow_provider_route_target_replacement: false,
                 admin_vpc: None,
                 common_internal_route_target: None,
                 additional_route_target_imports: vec![],
@@ -2508,6 +2509,7 @@ pub(in crate::tests) async fn network_configured_with_lldp(
             .get_managed_host_network_config(Request::new(
                 rpc::forge::ManagedHostNetworkConfigRequest {
                     dpu_machine_id: Some(*dpu_machine_id),
+                    ..Default::default()
                 },
             ))
             .await
@@ -2590,6 +2592,7 @@ async fn report_network_status(
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(*dpu_machine_id),
+                ..Default::default()
             },
         ))
         .await
@@ -2720,6 +2723,7 @@ async fn report_network_status(
     let status = rpc::forge::DpuNetworkStatus {
         dpu_machine_id: Some(*dpu_machine_id),
         dpu_agent_version: Some(dpu::TEST_DPU_AGENT_VERSION.to_string()),
+        supports_vpc_route_targets: false,
         observed_at: None,
         dpu_health: Some(dpu_health),
         network_config_version: Some(network_config.managed_host_config_version.clone()),

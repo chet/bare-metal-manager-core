@@ -200,6 +200,7 @@ impl TryFrom<rpc::DpuNetworkStatus> for MachineNetworkStatusObservation {
                 .dpu_machine_id
                 .ok_or(Self::Error::MissingArgument("dpu_machine_id"))?,
             agent_version: obs.dpu_agent_version.clone(),
+            supports_vpc_route_targets: obs.supports_vpc_route_targets,
             network_config_version: obs.network_config_version.and_then(|n| n.parse().ok()),
             client_certificate_expiry: obs.client_certificate_expiry_unix_epoch_secs,
             agent_version_superseded_at: None,
@@ -221,6 +222,7 @@ impl From<MachineNetworkStatusObservation> for rpc::DpuNetworkStatus {
         rpc::DpuNetworkStatus {
             dpu_machine_id: Some(m.machine_id),
             dpu_agent_version: m.agent_version.clone(),
+            supports_vpc_route_targets: m.supports_vpc_route_targets,
             observed_at: Some(m.observed_at.into()),
             network_config_version: m.network_config_version.map(|v| v.version_string()),
             instance_id: None,
@@ -289,6 +291,38 @@ mod tests {
     use carbide_test_support::Outcome::Yields;
 
     use super::*;
+
+    /// Uses the supplied capability, including false from an older agent, and
+    /// preserves that value through the stored observation and aggregate status response.
+    #[test]
+    fn vpc_route_target_capability_follows_the_report() {
+        carbide_test_support::value_scenarios!(run = |supported| {
+            let observed = MachineNetworkStatusObservation::try_from(rpc::DpuNetworkStatus {
+                dpu_machine_id: Some(
+                    "fm100dskla0ihp0pn4tv7v1js2k2mo37sl0jjr8141okqg8pjpdpfihaa80"
+                        .parse()
+                        .expect("valid fixture DPU ID"),
+                ),
+                supports_vpc_route_targets: supported,
+                ..Default::default()
+            })
+            .expect("convert DPU observation");
+
+            // Core persists the fresh observation, not a union of previously reported features.
+            let stored: MachineNetworkStatusObservation = serde_json::from_value(
+                serde_json::to_value(observed).expect("serialize DPU observation"),
+            )
+            .expect("read DPU observation");
+            let supported = stored.supports_vpc_route_targets;
+            let summary: rpc::DpuNetworkStatus = stored.into();
+            (supported, summary.supports_vpc_route_targets)
+        };
+            // An omitted protobuf bool is false and cannot authorize explicit routing policy.
+            "older agent" { false => (false, false), }
+            // A supporting agent remains identifiable after persistence and status conversion.
+            "supporting agent" { true => (true, true), }
+        );
+    }
 
     /// Keeps valid host acknowledgements when service metadata is omitted or malformed, and
     /// preserves absent NSGs and present empty reports so neither can become false applied evidence.
@@ -542,6 +576,7 @@ mod tests {
         let observed = MachineNetworkStatusObservation {
             machine_id, // Identify the DPU for the summary assertion.
             agent_version: None,
+            supports_vpc_route_targets: false,
             observed_at: DateTime::UNIX_EPOCH,
             network_config_version: Some("V2-T2".parse().expect("host version")), // Supply a populated host ACK for the summary assertion.
             client_certificate_expiry: None,

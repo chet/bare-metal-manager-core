@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! VPC, SPX partition and network segment checks for VNIs and routing policy returned by a pool
+//! VPC, SPX partition, and network segment checks for VNIs and routing policy returned by a pool
 //! provider.
 
 use model::resource_pool::remote::ProviderRouteTargetPolicy;
@@ -12,16 +12,22 @@ use crate::CarbideError;
 /// request saves it, and ownership lookup matches it, so renaming it would hide
 /// existing VPC and SPX partition allocations from deletion and leave their
 /// provider values held.
-pub(super) const VNI_SLOT: &str = "vni";
+pub(crate) const VNI_SLOT: &str = "vni";
 
 /// `validate` accepts only a usable 24-bit VNI. Provider routing policy is rejected
-/// because these consumers do not save it or include it in DPU
-/// configuration, and SPX partitions have no route targets.
+/// for consumers that cannot apply it to DPU configuration. VPCs validate their
+/// effective routing policy separately.
 pub(super) fn validate(
     vni: i32,
     route_target_policy: Option<&ProviderRouteTargetPolicy>,
 ) -> Result<(), CarbideError> {
     reject_route_target_policy(route_target_policy)?;
+    validate_value(vni)
+}
+
+/// Validate a provider VNI independently of the consumer's routing policy.
+/// VPCs validate their effective policy separately; other consumers reject it.
+pub(super) fn validate_value(vni: i32) -> Result<(), CarbideError> {
     if !(1..=0x00ff_ffff).contains(&vni) {
         return Err(CarbideError::internal(format!(
             "VNI provider returned `{vni}`; expected a value between 1 and 16777215",
@@ -30,7 +36,7 @@ pub(super) fn validate(
     Ok(())
 }
 
-/// Reject policy that these consumers cannot persist or apply to devices.
+/// Reject policy that these consumers cannot apply to devices.
 pub(super) fn reject_route_target_policy(
     route_target_policy: Option<&ProviderRouteTargetPolicy>,
 ) -> Result<(), CarbideError> {

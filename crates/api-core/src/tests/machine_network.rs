@@ -175,6 +175,7 @@ async fn record_dpu_network_status(
 ) {
     env.api
         .record_dpu_network_status(tonic::Request::new(DpuNetworkStatus {
+            supports_vpc_route_targets: false,
             dpu_machine_id: Some(dpu_machine_id),
             dpu_agent_version: Some(dpu::TEST_DPU_AGENT_VERSION.to_string()),
             observed_at: Some(SystemTime::now().into()),
@@ -1004,6 +1005,7 @@ async fn service_vpc_inventory_is_present_without_an_instance(pool: sqlx::PgPool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(non_dpf_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1023,6 +1025,7 @@ async fn service_vpc_inventory_is_present_without_an_instance(pool: sqlx::PgPool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpf_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1042,6 +1045,7 @@ async fn service_vpc_inventory_is_present_without_an_instance(pool: sqlx::PgPool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpf_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1072,6 +1076,7 @@ async fn service_vpc_inventory_is_present_without_an_instance(pool: sqlx::PgPool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpf_host.dpu_ids[1]),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1093,6 +1098,7 @@ async fn service_vpc_inventory_is_present_without_an_instance(pool: sqlx::PgPool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpf_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1111,6 +1117,7 @@ async fn service_vpc_inventory_is_present_without_an_instance(pool: sqlx::PgPool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpf_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .expect_err("missing DPU product evidence must not become zero capacity");
@@ -1123,6 +1130,7 @@ async fn service_vpc_inventory_is_present_without_an_instance(pool: sqlx::PgPool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(astra_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .expect_err("unconfigured BF4 Astra must not borrow BF4 Generic inventory");
@@ -1159,6 +1167,7 @@ async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::P
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(managed_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .expect_err("unconfigured BF4 Generic must not inherit Astra slots");
@@ -1175,6 +1184,7 @@ async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::P
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(astra_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1210,6 +1220,7 @@ async fn service_vpc_configured_zero_is_known_empty(pool: sqlx::PgPool) {
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(managed_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1242,6 +1253,7 @@ async fn service_vpc_configured_zero_is_known_empty(pool: sqlx::PgPool) {
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(managed_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .expect("zero service capacity does not require an expected-machine declaration")
@@ -1261,6 +1273,7 @@ async fn test_managed_host_network_config_machine_identity(pool: sqlx::PgPool) {
     let mh = api_fixtures::create_managed_host_multi_dpu(&env, 2).await;
     let message = ManagedHostNetworkConfigRequest {
         dpu_machine_id: Some(mh.dpu().id),
+        ..Default::default()
     };
     let expected = env
         .api
@@ -1341,6 +1354,7 @@ async fn test_managed_host_network_config(pool: sqlx::PgPool) {
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1447,6 +1461,7 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1521,6 +1536,7 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
     let routed_response = routed_api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .expect("routed admin configuration")
@@ -1551,6 +1567,8 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
         &snapshot,
         &dpu_machine_id,
         crate::ethernet_virtualization::AdminNetworkOptions {
+            fnn_config: env.api.runtime_config.fnn.as_ref(),
+            datacenter_asn: env.api.runtime_config.datacenter_asn,
             fnn_enabled: false,
             l3_only: false,
             booturl: &booturl,
@@ -1591,6 +1609,8 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
         &snapshot,
         &dpu_machine_id,
         crate::ethernet_virtualization::AdminNetworkOptions {
+            fnn_config: env.api.runtime_config.fnn.as_ref(),
+            datacenter_asn: env.api.runtime_config.datacenter_asn,
             fnn_enabled: true,
             l3_only: false,
             booturl: &booturl,
@@ -1622,6 +1642,7 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .expect("missing IPv6 SVI must not break an IPv4-only admin response")
@@ -1749,6 +1770,7 @@ async fn test_managed_host_network_config_supports_ipv6_only_admin(pool: sqlx::P
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1812,6 +1834,8 @@ async fn test_managed_host_network_config_supports_ipv6_only_admin(pool: sqlx::P
         &snapshot,
         &dpu_machine_id,
         crate::ethernet_virtualization::AdminNetworkOptions {
+            fnn_config: env.api.runtime_config.fnn.as_ref(),
+            datacenter_asn: env.api.runtime_config.datacenter_asn,
             fnn_enabled: false,
             l3_only: false,
             booturl: &None,
@@ -1837,6 +1861,7 @@ async fn test_managed_host_network_config_supports_ipv6_only_admin(pool: sqlx::P
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -1969,6 +1994,7 @@ async fn test_managed_host_network_config_omits_ipv6_outside_reassigned_admin_se
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -2087,6 +2113,7 @@ async fn test_managed_host_network_config_omits_admin_ipv6_when_host_owns_vrr_ad
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -2133,6 +2160,7 @@ async fn assert_admin_ipv6_omitted_while_ipv4_survives(
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -2336,6 +2364,7 @@ async fn test_managed_host_network_config_does_not_clear_use_admin_network_chang
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -2361,6 +2390,7 @@ async fn service_vpc_network_status_persists_without_an_instance_version(pool: s
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .expect("secondary network config")
@@ -2465,6 +2495,7 @@ async fn service_vpc_network_status_persists_without_an_instance_version(pool: s
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(dpu_machine_id),
+                ..Default::default()
             }))
             .await
             .expect("pending Admin transition")
@@ -2647,6 +2678,7 @@ async fn test_record_dpu_network_status_clears_use_admin_network_changed_for_mat
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -2678,6 +2710,7 @@ async fn test_rejected_network_observation_does_not_acknowledge_admin_network_ch
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -2823,6 +2856,7 @@ async fn test_managed_host_network_config_with_sitewide_bgp_password(pool: sqlx:
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -2865,6 +2899,7 @@ async fn test_managed_host_network_config_normalizes_legacy_global_route_targets
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -2907,6 +2942,7 @@ async fn test_managed_host_network_config_narrows_interface_anycast_prefixes(poo
     let env = api_fixtures::create_test_env_with_overrides(
         pool,
         TestEnvOverrides::default().with_fnn_config(Some(FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],
@@ -2994,6 +3030,7 @@ async fn test_managed_host_network_config_narrows_interface_anycast_prefixes(poo
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(mh.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -3062,6 +3099,7 @@ async fn test_managed_host_network_config_includes_per_vpc_routing_profiles(pool
     let env = api_fixtures::create_test_env_with_overrides(
         pool,
         TestEnvOverrides::default().with_fnn_config(Some(FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],
@@ -3183,6 +3221,7 @@ async fn test_managed_host_network_config_includes_per_vpc_routing_profiles(pool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(mh.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -3334,6 +3373,7 @@ async fn service_vpc_endpoints_use_local_selected_vpc_state(pool: sqlx::PgPool) 
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3342,6 +3382,7 @@ async fn service_vpc_endpoints_use_local_selected_vpc_state(pool: sqlx::PgPool) 
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[1]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3510,6 +3551,7 @@ async fn service_vpc_endpoints_refresh_only_selected_vpc_nsg(pool: sqlx::PgPool)
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3564,6 +3606,7 @@ async fn service_vpc_endpoints_refresh_only_selected_vpc_nsg(pool: sqlx::PgPool)
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3572,6 +3615,7 @@ async fn service_vpc_endpoints_refresh_only_selected_vpc_nsg(pool: sqlx::PgPool)
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[1]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3664,6 +3708,7 @@ async fn service_vpc_endpoints_refresh_only_selected_vpc_nsg(pool: sqlx::PgPool)
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3710,6 +3755,7 @@ async fn service_vpc_endpoints_refresh_only_selected_vpc_nsg(pool: sqlx::PgPool)
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3764,6 +3810,7 @@ async fn service_vpc_endpoints_follow_host_network_mode(pool: sqlx::PgPool) {
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3772,6 +3819,7 @@ async fn service_vpc_endpoints_follow_host_network_mode(pool: sqlx::PgPool) {
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[1]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3802,6 +3850,7 @@ async fn service_vpc_endpoints_follow_host_network_mode(pool: sqlx::PgPool) {
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -3843,6 +3892,7 @@ async fn service_vpc_endpoints_reject_invalid_retained_networks(pool: sqlx::PgPo
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .expect_err("service VPC without a VNI must not produce networking");
@@ -3885,6 +3935,7 @@ async fn service_vpc_endpoints_reject_invalid_retained_networks(pool: sqlx::PgPo
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .expect_err(
@@ -3914,6 +3965,7 @@ async fn service_vpc_endpoints_reject_invalid_retained_networks(pool: sqlx::PgPo
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             }))
             .await
             .expect_err(
@@ -4008,6 +4060,7 @@ async fn service_vpc_endpoints_reject_invalid_retained_networks(pool: sqlx::PgPo
                 .get_managed_host_network_config(tonic::Request::new(
                     ManagedHostNetworkConfigRequest {
                         dpu_machine_id: Some(endpoint.dpu_id),
+                        ..Default::default()
                     },
                 ))
                 .await
@@ -4073,6 +4126,7 @@ async fn service_vpc_endpoint_filtering_preserves_allocations(pool: sqlx::PgPool
                 .get_managed_host_network_config(tonic::Request::new(
                     ManagedHostNetworkConfigRequest {
                         dpu_machine_id: Some(*dpu_id),
+                        ..Default::default()
                     },
                 ))
                 .await
@@ -4112,6 +4166,7 @@ async fn service_vpc_endpoint_filtering_preserves_allocations(pool: sqlx::PgPool
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[1]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -4171,6 +4226,7 @@ async fn service_vpc_endpoint_filtering_preserves_allocations(pool: sqlx::PgPool
             .api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[1]),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -4375,6 +4431,7 @@ async fn service_vpc_endpoint_reuses_host_vpc_loopback(pool: sqlx::PgPool) {
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(managed_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -4472,6 +4529,7 @@ async fn service_vpc_endpoint_reuses_host_vpc_loopback(pool: sqlx::PgPool) {
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(managed_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -4579,6 +4637,7 @@ async fn service_only_vpc_without_loopbacks_does_not_allocate(pool: sqlx::PgPool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(endpoint.dpu_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -4775,6 +4834,7 @@ async fn service_vpc_local_vpcs_preserve_policy_and_rollback(pool: sqlx::PgPool)
         env.api.get_managed_host_network_config(tonic::Request::new(
             ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[1]),
+                ..Default::default()
             },
         ))
     };
@@ -4957,6 +5017,7 @@ async fn service_only_vpc_loopback_exhaustion_withholds_response(pool: sqlx::PgP
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(managed_host.dpu_ids[1]),
+            ..Default::default()
         }))
         .await
         .expect_err("exhausted tenant VRF loopback pool must withhold service networking");
@@ -5004,6 +5065,7 @@ async fn test_managed_host_network_config_rejects_negative_tenant_vni(pool: sqlx
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(managed_host.dpu().id),
+            ..Default::default()
         }))
         .await
         .expect_err("negative retained VNI must be rejected");
@@ -5069,6 +5131,7 @@ async fn test_managed_host_network_config_omits_fnn_vrf_loopback_by_default(pool
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -5147,6 +5210,7 @@ async fn test_managed_host_network_config_includes_fnn_vrf_loopback_when_enabled
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -5221,6 +5285,7 @@ async fn test_managed_host_network_config_omits_admin_fnn_vrf_loopback_by_defaul
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -5292,6 +5357,7 @@ async fn test_managed_host_network_config_omits_disabled_admin_fnn_routing_profi
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(managed_host.dpu_ids[0]),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -5351,6 +5417,7 @@ async fn test_managed_host_network_config_errors_when_sitewide_bgp_password_miss
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .expect_err("missing site-wide BGP password should fail");
@@ -5399,6 +5466,7 @@ prefix = "2001:db8:2390::/126"
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_ids[0]),
+            ..Default::default()
         }))
         .await
         .expect("DPU 1 network config")
@@ -5407,6 +5475,7 @@ prefix = "2001:db8:2390::/126"
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_ids[1]),
+            ..Default::default()
         }))
         .await
         .expect("DPU 2 network config")
@@ -5661,6 +5730,7 @@ async fn test_managed_host_network_config_with_extension_services(pool: sqlx::Pg
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_1_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -5715,6 +5785,7 @@ async fn test_dpu_health_is_required(pool: sqlx::PgPool) {
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -5726,6 +5797,7 @@ async fn test_dpu_health_is_required(pool: sqlx::PgPool) {
     let err = env
         .api
         .record_dpu_network_status(tonic::Request::new(DpuNetworkStatus {
+            supports_vpc_route_targets: false,
             dpu_machine_id: Some(dpu_machine_id),
             dpu_agent_version: Some(dpu::TEST_DPU_AGENT_VERSION.to_string()),
             observed_at: Some(SystemTime::now().into()),

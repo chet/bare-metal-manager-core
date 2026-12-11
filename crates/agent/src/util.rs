@@ -309,6 +309,7 @@ pub async fn get_periodic_dpu_config(
 ) -> Result<rpc::forge::ManagedHostNetworkConfigResponse, eyre::Error> {
     let request = tonic::Request::new(ManagedHostNetworkConfigRequest {
         dpu_machine_id: Some(DpuMachineId::try_from(*dpu_machine_id)?),
+        supports_vpc_route_targets: true,
     });
 
     let resp = match client.get_managed_host_network_config(request).await {

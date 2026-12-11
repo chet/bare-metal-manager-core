@@ -3392,6 +3392,14 @@ pub struct SpdmConfig {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FnnConfig {
+    /// Allow a provider's VPC assignment to replace generated own route targets.
+    /// Defaults to false. Replacement keeps configured profile/site additions
+    /// and requires compatible DPUs for placement and configuration.
+    /// Release replacement assignments before disabling this setting. Core and
+    /// agent downgrades with active provider policies are unsupported.
+    #[serde(default)]
+    pub allow_provider_route_target_replacement: bool,
+
     /// Optional FNN configuration for the admin network VPC.
     #[serde(default)]
     pub admin_vpc: Option<AdminFnnConfig>,
@@ -6156,6 +6164,7 @@ path = "credentials.yaml"
         value_scenarios!(
             run = |(profile, overrides)| {
                 let fnn = FnnConfig {
+                    allow_provider_route_target_replacement: false,
                     admin_vpc: None,
                     common_internal_route_target: None,
                     additional_route_target_imports: vec![],
@@ -6232,6 +6241,7 @@ path = "credentials.yaml"
             ]
         "#).expect("conditional export profile");
         let fnn = FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],
@@ -6393,6 +6403,7 @@ path = "credentials.yaml"
             "unsupported global settings" {
                 // The common internal tag is shared by every VPC.
                 FnnConfig {
+                    allow_provider_route_target_replacement: false,
                     admin_vpc: None,
                     common_internal_route_target: Some(symbolic_target.clone()),
                     additional_route_target_imports: vec![],
@@ -6402,6 +6413,7 @@ path = "credentials.yaml"
 
                 // Additional imports have no single VPC VNI for symbolic resolution.
                 FnnConfig {
+                    allow_provider_route_target_replacement: false,
                     admin_vpc: None,
                     common_internal_route_target: None,
                     additional_route_target_imports: vec![symbolic_target.clone()],
@@ -6413,6 +6425,7 @@ path = "credentials.yaml"
             "per-VPC profiles" {
                 // Named and admin profiles are resolved only after their VPC is known.
                 FnnConfig {
+                    allow_provider_route_target_replacement: false,
                     admin_vpc: Some(AdminFnnConfig {
                         enabled: true,
                         l3_only: false,
@@ -6526,6 +6539,7 @@ path = "credentials.yaml"
             ..Default::default()
         };
         let fnn = FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],
@@ -6556,6 +6570,7 @@ path = "credentials.yaml"
     #[test]
     fn vpc_routing_profile_resolution_reports_consistent_errors() {
         let fnn = FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],

@@ -394,6 +394,7 @@ async fn service_interfaces_for_dpu(
                     endpoint.vpc_id,
                     peering_policy,
                     api.runtime_config.fnn.as_ref(),
+                    api.runtime_config.datacenter_asn,
                 )
                 .await?,
             ),
@@ -491,6 +492,7 @@ async fn service_interfaces_for_dpu(
             vpc_peer_prefixes: resolved_vpc.vpc_peer_prefixes.clone(),
             vpc_peer_vnis: resolved_vpc.vpc_peer_vnis.clone(),
             vpc_routing_profile: Some(vpc_routing_profile),
+            vpc_route_targets: resolved_vpc.vpc_route_targets.clone(),
             interface_routing_profile: None,
             network_security_group,
             mtu: Some(segment.config.mtu as u32),
@@ -509,6 +511,7 @@ async fn service_interfaces_for_dpu(
 async fn render_network_config(
     api: &Api,
     dpu_machine_id: DpuMachineId,
+    supports_vpc_route_targets: bool,
     loopbacks: &mut RenderLoopbacks<'_>,
 ) -> Result<Option<rpc::ManagedHostNetworkConfigResponse>, tonic::Status> {
     let mut txn = if loopbacks.has_provider_work() {
@@ -671,6 +674,8 @@ async fn render_network_config(
             l3_only: admin_l3_only,
             booturl: &booturl_override,
             routing_profile: admin_vpc_routing_profile,
+            fnn_config: api.runtime_config.fnn.as_ref(),
+            datacenter_asn: api.runtime_config.datacenter_asn,
         },
         loopbacks,
     )
@@ -894,6 +899,7 @@ async fn render_network_config(
                     },
                     &booturl_override,
                     api.runtime_config.fnn.as_ref(),
+                    api.runtime_config.datacenter_asn,
                     instance_dhcp_options.as_ref(),
                 )
                 .await?;
@@ -916,6 +922,24 @@ async fn render_network_config(
         loopbacks,
     )
     .await?;
+
+    // An old agent ignores the new field and would reconstruct generated targets.
+    // Use this caller's capability: a new agent must fetch config before its
+    // first status report, and an old agent cannot use a stale supported report.
+    let needs_route_targets =
+        (use_admin_network && is_primary_dpu && admin_interface_rpc.vpc_route_targets.is_some())
+            || tenant_interfaces
+                .iter()
+                .any(|interface| interface.vpc_route_targets.is_some())
+            || service_interfaces
+                .iter()
+                .any(|interface| interface.vpc_route_targets.is_some());
+    if needs_route_targets && !supports_vpc_route_targets {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "DPU {dpu_machine_id} config request does not support provider VPC route targets"
+        ))
+        .into());
+    }
 
     // Service-only DPUs need FNN response settings even while their host-facing mode remains Admin.
     if tenant_interfaces.is_empty() && !service_interfaces.is_empty() {
@@ -1325,7 +1349,12 @@ pub(crate) async fn get_managed_host_network_config(
             // Reads that need no provider work keep their existing transaction
             // and caller deadline, even when the pool selects a provider.
             let bounded = loopbacks.has_provider_work();
-            let render = render_network_config(api, dpu_machine_id, &mut loopbacks);
+            let render = render_network_config(
+                api,
+                dpu_machine_id,
+                request.supports_vpc_route_targets,
+                &mut loopbacks,
+            );
             let response = if bounded {
                 api.cancel_token
                     .run_until_cancelled(tokio::time::timeout_at(deadline, render))

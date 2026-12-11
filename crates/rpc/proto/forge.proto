@@ -6009,6 +6009,9 @@ enum MachineHardwareInfoUpdateType {
 
 message ManagedHostNetworkConfigRequest {
   common.MachineId dpu_machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
+  // Whether the requesting binary supports authoritative VPC route-target membership.
+  // Defaults to false for legacy callers, independently of previously reported DPU status.
+  bool supports_vpc_route_targets = 2;
 }
 
 message ManagedHostNetworkConfigResponse {
@@ -6266,6 +6269,9 @@ message ManagedHostServiceInterfaceConfig {
   // The VPC has no loopback if no rendered port supplies one.
   // Present host and service loopback values for the same VNI must match.
   optional string tenant_vrf_loopback_ip = 17;
+  // Complete FNN route targets resolved by Core. Omission uses legacy VNI,
+  // routing-profile, and site composition; present empty lists add no targets.
+  optional VpcRouteTargets vpc_route_targets = 18;
 }
 
 // Complete fixed service-slot inventory for one DPU deployment.
@@ -6466,6 +6472,10 @@ message FlatInterfaceConfig {
   // tenant_vrf_loopback_ip or prefixless IPv6 sidecar when a populated list
   // omits that value. At most one entry may contain tenant_vrf_loopback_ip.
   repeated InterfaceAddressConfig addresses = 22;
+
+  // Complete FNN route targets resolved by Core. Omission preserves legacy
+  // composition; presence replaces it, including an explicitly empty direction.
+  optional VpcRouteTargets vpc_route_targets = 23;
 
   // The details of the network security group associated with
   // either the instance or its parent VPC.
@@ -7456,6 +7466,9 @@ message DpuNetworkStatus {
   // Missing or malformed identities, duplicate identities, invalid NSG metadata, or a malformed
   // service-network generation discard the complete service report without rejecting host acknowledgement.
   optional ServiceVpcNetworkStatusObservation service_vpc_network_observation = 20;
+  // Understands authoritative VpcRouteTargets, including suppression of generated
+  // and automatic membership. Omitted/false supplies no support evidence.
+  bool supports_vpc_route_targets = 21;
 }
 
 // Reports every distinct service interface in one successfully reconciled response.
@@ -15183,4 +15196,16 @@ message NicFirmwareDispatchStatus {
     // such an attempt it requires manual intervention.
     optional google.protobuf.Timestamp reconcile_after = 5;
   }
+}
+
+// Complete EVPN membership for one VPC, including its own, configured, and
+// authorized peer targets. Agents must not append legacy generated targets.
+message VpcRouteTargets {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Explicit import targets in rendering order. Empty means no explicit imports.
+  repeated common.RouteTarget imports = 1;
+  // Explicit export targets in rendering order. Empty emits an empty target map.
+  repeated common.RouteTarget exports = 2;
+  // Whether NVUE may derive automatic import targets. False suppresses `auto`.
+  bool import_automatically = 3;
 }

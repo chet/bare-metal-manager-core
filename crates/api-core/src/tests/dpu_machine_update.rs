@@ -134,6 +134,7 @@ async fn test_find_available_outdated_dpus_with_unhealthy(
     let machine_obs = MachineNetworkStatusObservation {
         machine_id: unhealthy_dpu_machine_id,
         agent_version: None,
+        supports_vpc_route_targets: false,
         observed_at: chrono::Utc::now(),
         network_config_version: None,
         client_certificate_expiry: None,

@@ -13,7 +13,7 @@ use carbide_network::virtualization::VpcVirtualizationType;
 use carbide_resource_pool::PoolDefinitionSource;
 use carbide_resource_pool_api::v1;
 use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
-use carbide_uuid::vpc::VpcId;
+use carbide_uuid::vpc::{VpcId, VpcPrefixId};
 use db::TransactionVending as _;
 use db::resource_pool::remote;
 use model::instance::config::network::{InstanceInterfaceRoutingProfile, InstanceNetworkConfig};
@@ -25,13 +25,18 @@ use model::resource_pool::allocation::{
 use model::resource_pool::common::{EXTERNAL_VPC_VNI, VPC_VNI};
 use model::resource_pool::remote::{
     AllocationResult, AllocationSelection, CompletionAuthority, ProviderRouteTargetMode,
+    ProviderRouteTargetPolicy,
 };
-use model::vpc::VpcDefinition;
+use model::vpc::{RouteTargetConfig, VpcDefinition};
 use rpc::forge;
 use rpc::forge::forge_server::Forge;
 use sqlx::PgPool;
 use tonic::{Code, Request};
 
+use crate::tests::common::api_fixtures;
+use crate::tests::common::api_fixtures::instance::{
+    default_os_config, default_tenant_config, single_interface_network_config,
+};
 use crate::tests::common::api_fixtures::tenant::create_fixture_tenant;
 use crate::tests::common::resource_pool::{RemotePool, RemotePoolFixture};
 use crate::tests::common::rpc_builder::{VpcCreationRequest, VpcDeletionRequest};
@@ -97,6 +102,29 @@ async fn create_tenant(fixture: &RemotePoolFixture, name: &str, profile: &str) -
         }))
         .await?;
     Ok(())
+}
+
+/// Reloads the VPC through the production network-config resolver under its
+/// routing read lock. `vpc_id` identifies the VPC whose DPU configuration is read.
+async fn resolved_route_targets(
+    fixture: &RemotePoolFixture,
+    vpc_id: VpcId,
+) -> eyre::Result<Option<forge::VpcRouteTargets>> {
+    let mut txn = fixture.env.pool.txn_begin().await?;
+    db::tenant_prefix_overlap::lock_config(&mut txn).await?;
+    let config = &fixture.env.api.runtime_config;
+    let resolved = crate::ethernet_virtualization::resolve_vpc_network_config(
+        &mut txn,
+        vpc_id,
+        config
+            .vpc_peering_policy_on_existing
+            .or(config.vpc_peering_policy),
+        config.fnn.as_ref(),
+        config.datacenter_asn,
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(resolved.vpc_route_targets)
 }
 
 /// Both VNI pools go through the API's shared create, lookup, and delete path.
@@ -521,46 +549,70 @@ async fn remote_vpc_cancels_after_admission_changes_or_shutdown(
     fixture.stop().await
 }
 
-/// VPCs don't store provider route-target policy yet. Creation rejects an
-/// assignment that includes one before attaching it, and keeps the request so
-/// recovery can return the value.
+/// Replacement requires operator opt-in. Rejection cancels the exact assignment,
+/// and an opted-in retry advertises only its exclusive identity to peers.
 #[crate::sqlx_test]
-async fn remote_vpc_cancels_an_unsupported_provider_policy(database: PgPool) -> eyre::Result<()> {
-    let fixture = vpc_fixture(
+async fn remote_vpc_replacement_requires_opt_in_and_uses_peer_identity(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let identity = v1::RouteTarget {
+        asn: 64512,
+        vni: 701,
+    };
+    let shared = v1::RouteTarget {
+        asn: 64512,
+        vni: 702,
+    };
+    // Keep the peer's external VNI Integrated so its generated identity differs
+    // from the replacement policy issued for the internal VPC.
+    let mut fixture = RemotePoolFixture::start_with(
         database,
+        &VPC_POOLS[..1],
         Some(v1::RouteTargetPolicy {
-            mode: v1::RouteTargetMode::PreserveGenerated as i32,
-            ..Default::default()
+            mode: v1::RouteTargetMode::ReplaceGenerated as i32,
+            imports: Some(v1::RouteTargets {
+                values: vec![identity],
+            }),
+            exports: Some(v1::RouteTargets {
+                values: vec![identity, shared],
+            }),
+            peer_identity: vec![identity],
         }),
     )
     .await?;
+    fixture
+        .initialize(PoolDefinitionSource::SeedConfiguration)
+        .await?;
+    create_tenant(&fixture, "policy-tenant", "INTERNAL").await?;
     let vpc_id = VpcId::new();
+    let request = || {
+        VpcCreationRequest::builder("policy-tenant")
+            .id(vpc_id)
+            .metadata(rpc::Metadata {
+                name: "provider-policy".into(),
+                ..Default::default()
+            })
+            .network_virtualization_type(forge::VpcVirtualizationType::Fnn as i32)
+            .routing_profile_type("INTERNAL")
+            .tonic_request()
+    };
 
     let error = fixture
         .env
         .api
-        .create_vpc(
-            VpcCreationRequest::builder("policy-tenant")
-                .id(vpc_id)
-                .metadata(rpc::Metadata {
-                    name: "unsupported-provider-policy".into(),
-                    ..Default::default()
-                })
-                .network_virtualization_type(forge::VpcVirtualizationType::Flat as i32)
-                .tonic_request(),
-        )
+        .create_vpc(request())
         .await
-        .expect_err("VPCs cannot apply provider routing policy");
+        .expect_err("replacement must be explicitly enabled");
 
     assert_eq!(error.code(), Code::FailedPrecondition);
     assert!(
         error
             .message()
-            .contains("provider route-target policy is not supported"),
+            .contains("requires fnn.allow_provider_route_target_replacement"),
         "{error}"
     );
     assert!(
-        db::vpc::find_by_name(&fixture.env.pool, "unsupported-provider-policy")
+        db::vpc::find_by_name(&fixture.env.pool, "provider-policy")
             .await?
             .is_empty()
     );
@@ -579,18 +631,490 @@ async fn remote_vpc_cancels_an_unsupported_provider_policy(database: PgPool) -> 
             .as_ref()
             .expect("saved provider policy")
             .mode,
-        ProviderRouteTargetMode::Preserve,
+        ProviderRouteTargetMode::Replace,
     );
 
     fixture
         .remote(VPC_VNI)
         .reconcile(cancelling.allocation_id, &fixture.cancel)
         .await?;
-    assert_eq!(
-        receipt(&fixture, vpc_id).await?.state,
-        AllocationState::Cancelled
-    );
+    let cancelled = receipt(&fixture, vpc_id).await?;
+    assert_eq!(cancelled.state, AllocationState::Cancelled);
+    assert_eq!(cancelled.source, cancelling.source);
     assert_eq!(fixture.provider.local.provisioned_count(), 0);
+
+    // Opt-in changes admission, not the provider's assignment contract. The
+    // retry can attach after recovery has returned the rejected reservation.
+    let mut config = (*fixture.env.config).clone();
+    config
+        .fnn
+        .as_mut()
+        .expect("FNN config")
+        .allow_provider_route_target_replacement = true;
+    fixture.env.config = std::sync::Arc::new(config);
+    fixture
+        .initialize(PoolDefinitionSource::SeedConfiguration)
+        .await?;
+    fixture.env.api.create_vpc(request()).await?;
+    let attached = receipt(&fixture, vpc_id).await?;
+    assert_eq!(attached.state, AllocationState::Attached);
+    let replacement = resolved_route_targets(&fixture, vpc_id)
+        .await?
+        .expect("replacement targets");
+    let identity = rpc::common::RouteTarget {
+        asn: 64512,
+        vni: Some(701),
+        vni_self: false,
+    };
+    let shared = rpc::common::RouteTarget {
+        asn: 64512,
+        vni: Some(shared.vni),
+        vni_self: false,
+    };
+    assert_eq!(replacement.imports, vec![identity]);
+    assert_eq!(replacement.exports, vec![identity, shared]);
+    assert!(!replacement.import_automatically);
+
+    let peer = fixture
+        .env
+        .api
+        .create_vpc(
+            VpcCreationRequest::builder("policy-tenant")
+                .network_virtualization_type(forge::VpcVirtualizationType::Fnn as i32)
+                .routing_profile_type("EXTERNAL")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    let peer_id = peer.id.expect("peer VPC ID");
+    fixture
+        .env
+        .api
+        .create_vpc_peering(Request::new(forge::VpcPeeringCreationRequest {
+            id: None,
+            vpc_id: Some(vpc_id),
+            peer_vpc_id: Some(peer_id),
+        }))
+        .await?;
+
+    // A peer imports the declared identity, never the replacement VNI or its
+    // shared export tag. Its own generated membership remains intact.
+    let peer_targets = resolved_route_targets(&fixture, peer_id)
+        .await?
+        .expect("peer targets");
+    let own = rpc::common::RouteTarget {
+        asn: fixture.env.config.datacenter_asn,
+        vni: peer.status.expect("peer status").vni,
+        vni_self: false,
+    };
+    assert_eq!(peer_targets.imports, vec![own, identity]);
+    assert_eq!(peer_targets.exports, vec![own]);
+    assert!(peer_targets.import_automatically);
+    assert_eq!(receipt(&fixture, vpc_id).await?, attached);
+    fixture.stop().await
+}
+
+/// Preserve mode attaches the complete policy with the VPC. Rebuilding the API
+/// and rendering while allocation RPCs fail still uses that saved assignment.
+#[crate::sqlx_test]
+async fn remote_vpc_preserve_policy_survives_api_reconstruction(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let target = v1::RouteTarget {
+        asn: 64512,
+        vni: 701,
+    };
+    let mut fixture = vpc_fixture(
+        database,
+        Some(v1::RouteTargetPolicy {
+            mode: v1::RouteTargetMode::PreserveGenerated as i32,
+            imports: Some(v1::RouteTargets {
+                values: vec![target],
+            }),
+            exports: Some(v1::RouteTargets {
+                values: vec![target],
+            }),
+            peer_identity: vec![],
+        }),
+    )
+    .await?;
+    create_tenant(&fixture, "preserve-policy", "INTERNAL").await?;
+    let created = fixture
+        .env
+        .api
+        .create_vpc(
+            VpcCreationRequest::builder("preserve-policy")
+                .network_virtualization_type(forge::VpcVirtualizationType::Fnn as i32)
+                .routing_profile_type("INTERNAL")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    let id = created.id.expect("VPC ID");
+    let attached = receipt(&fixture, id).await?;
+    assert_eq!(attached.state, AllocationState::Attached);
+    let AllocationSource::Remote {
+        result: Some(AllocationResult::Allocated(assignment)),
+        ..
+    } = &attached.source
+    else {
+        panic!("attached VPC must retain its policy: {attached:?}");
+    };
+    let saved_target = RouteTargetConfig {
+        asn: 64512,
+        vni: Some(701),
+        vni_self: false,
+    };
+    assert_eq!(
+        assignment.route_target_policy,
+        Some(ProviderRouteTargetPolicy {
+            mode: ProviderRouteTargetMode::Preserve,
+            imports: Some(vec![saved_target.clone()]),
+            exports: Some(vec![saved_target]),
+            peer_identity: vec![],
+        })
+    );
+
+    fixture
+        .initialize(PoolDefinitionSource::SeedConfiguration)
+        .await?;
+    fixture
+        .provider
+        .allocation_unavailable
+        .store(true, Ordering::SeqCst);
+    let calls = (
+        fixture.provider.allocations.load(Ordering::SeqCst),
+        fixture.provider.recoveries.load(Ordering::SeqCst),
+    );
+    let resolved = resolved_route_targets(&fixture, id)
+        .await?
+        .expect("saved policy targets");
+    let own = rpc::common::RouteTarget {
+        asn: fixture.env.config.datacenter_asn,
+        vni: created.status.expect("VPC status").vni,
+        vni_self: false,
+    };
+    let extra = rpc::common::RouteTarget {
+        asn: 64512,
+        vni: Some(701),
+        vni_self: false,
+    };
+    assert_eq!(resolved.imports, vec![own, extra]);
+    assert_eq!(resolved.exports, vec![own, extra]);
+    assert!(resolved.import_automatically);
+    assert_eq!(receipt(&fixture, id).await?, attached);
+    assert_eq!(
+        (
+            fixture.provider.allocations.load(Ordering::SeqCst),
+            fixture.provider.recoveries.load(Ordering::SeqCst)
+        ),
+        calls
+    );
+    fixture.stop().await
+}
+
+/// A replacement VPC can exist without a peer identity, but peering must fail
+/// atomically rather than treating a shared export tag as that identity.
+#[crate::sqlx_test]
+async fn remote_vpc_peering_requires_a_safe_provider_identity(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let target = v1::RouteTarget {
+        asn: 64512,
+        vni: 701,
+    };
+    let mut fixture = RemotePoolFixture::start_with(
+        database,
+        &VPC_POOLS[..1],
+        Some(v1::RouteTargetPolicy {
+            mode: v1::RouteTargetMode::ReplaceGenerated as i32,
+            imports: Some(v1::RouteTargets {
+                values: vec![target],
+            }),
+            exports: Some(v1::RouteTargets {
+                values: vec![target],
+            }),
+            peer_identity: vec![],
+        }),
+    )
+    .await?;
+    let mut config = (*fixture.env.config).clone();
+    config
+        .fnn
+        .as_mut()
+        .expect("FNN config")
+        .allow_provider_route_target_replacement = true;
+    fixture.env.config = std::sync::Arc::new(config);
+    fixture
+        .initialize(PoolDefinitionSource::SeedConfiguration)
+        .await?;
+    create_tenant(&fixture, "missing-identity", "INTERNAL").await?;
+    let mut ids = Vec::new();
+    for profile in ["INTERNAL", "EXTERNAL"] {
+        // The provider-backed source lacks identity; the Integrated peer still
+        // has its ordinary generated identity and can otherwise peer with it.
+        let vpc = fixture
+            .env
+            .api
+            .create_vpc(
+                VpcCreationRequest::builder("missing-identity")
+                    .network_virtualization_type(forge::VpcVirtualizationType::Fnn as i32)
+                    .routing_profile_type(profile)
+                    .tonic_request(),
+            )
+            .await?
+            .into_inner();
+        ids.push(vpc.id.expect("VPC ID"));
+    }
+    let attached = receipt(&fixture, ids[0]).await?;
+    let error = fixture
+        .env
+        .api
+        .create_vpc_peering(Request::new(forge::VpcPeeringCreationRequest {
+            id: None,
+            vpc_id: Some(ids[0]),
+            peer_vpc_id: Some(ids[1]),
+        }))
+        .await
+        .expect_err("replacement exports do not imply a safe peer identity");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(
+        error
+            .message()
+            .contains("no safe route-target identity for peering"),
+        "{error}"
+    );
+    assert!(
+        db::vpc_peering::find_ids(&fixture.env.pool, None)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(receipt(&fixture, ids[0]).await?, attached);
+    assert_eq!(fixture.provider.local.provisioned_count(), 1);
+    fixture.stop().await
+}
+
+/// Provider imports cannot connect an otherwise eligible reused prefix. Both
+/// prefix creation and provider attachment must reject the second operation,
+/// without changing the first prefix or losing the provider cleanup request.
+#[crate::sqlx_test]
+async fn provider_route_target_sharing_blocks_prefix_reuse_in_both_orders(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let datacenter_asn = 64512;
+    // Request this manual Integrated value explicitly, rather than assuming
+    // which automatic VNI the first VPC receives.
+    let source_vni = 60001;
+    let mut fixture = RemotePoolFixture::start_with(
+        database,
+        &VPC_POOLS[1..],
+        Some(v1::RouteTargetPolicy {
+            mode: v1::RouteTargetMode::PreserveGenerated as i32,
+            imports: Some(v1::RouteTargets {
+                values: vec![v1::RouteTarget {
+                    asn: datacenter_asn,
+                    vni: source_vni,
+                }],
+            }),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let mut config = (*fixture.env.config).clone();
+    config.datacenter_asn = datacenter_asn;
+    config.tenant_prefix_overlap_enabled = true;
+    config.vpc_isolation_behavior = crate::cfg::file::VpcIsolationBehaviorType::MutualIsolation;
+    config.site_fabric_prefixes = vec!["10.0.0.0/8".parse()?];
+    config
+        .fnn
+        .as_mut()
+        .expect("FNN config")
+        .routing_profiles
+        .get_mut("INTERNAL")
+        .expect("internal profile")
+        .tenant_prefix_overlap_eligible = true;
+    fixture.env.config = std::sync::Arc::new(config);
+    fixture
+        .initialize(PoolDefinitionSource::SeedConfiguration)
+        .await?;
+    let tenant = "provider-sharing";
+    create_tenant(&fixture, tenant, "INTERNAL").await?;
+    let source_id = VpcId::new();
+    let isolated_id = VpcId::new();
+    for (id, requested) in [
+        // The provider imports this VPC's generated identity.
+        (source_id, Some(source_vni)),
+        // A distinct VNI permits isolated prefix reuse in the absence of sharing.
+        (isolated_id, None),
+    ] {
+        let mut request = VpcCreationRequest::builder(tenant)
+            .id(id)
+            .network_virtualization_type(forge::VpcVirtualizationType::Fnn as i32)
+            .routing_profile_type("INTERNAL");
+        if let Some(vni) = requested {
+            request = request.vni(vni);
+        }
+        let created = fixture
+            .env
+            .api
+            .create_vpc(request.tonic_request())
+            .await?
+            .into_inner();
+        if let Some(vni) = requested {
+            assert_eq!(created.status.expect("VPC status").vni, Some(vni));
+        }
+    }
+    let parent = super::vpc_prefix::seed_tenant_managed_site_prefix(
+        &fixture.env,
+        tenant,
+        "10.100.0.0/16",
+        model::site_prefix::SitePrefixLifecycleState::Ready,
+    )
+    .await;
+    let prefix_request = |id, vpc_id| {
+        Request::new(forge::VpcPrefixCreationRequest {
+            id: Some(id),
+            vpc_id: Some(vpc_id),
+            config: Some(forge::VpcPrefixConfig {
+                prefix: "10.100.1.0/24".into(),
+            }),
+            metadata: Some(rpc::Metadata {
+                name: "shared-cidr".into(),
+                ..Default::default()
+            }),
+            site_prefix_id: Some(parent),
+            ..Default::default()
+        })
+    };
+    let first_prefix_id = VpcPrefixId::new();
+    let second_prefix_id = VpcPrefixId::new();
+    let first_prefix = fixture
+        .env
+        .api
+        .create_vpc_prefix(prefix_request(first_prefix_id, source_id))
+        .await?
+        .into_inner();
+    let provider_request = |id| {
+        VpcCreationRequest::builder(tenant)
+            .id(id)
+            .network_virtualization_type(forge::VpcVirtualizationType::Fnn as i32)
+            .routing_profile_type("EXTERNAL")
+            .vni(50_001_u32)
+            .tonic_request()
+    };
+    let provider_id = VpcId::new();
+    fixture
+        .env
+        .api
+        .create_vpc(provider_request(provider_id))
+        .await?;
+    let attached = receipt(&fixture, provider_id).await?;
+    assert_eq!(attached.state, AllocationState::Attached);
+
+    // The provider has already imported the source identity. The post-write
+    // check must roll back the otherwise eligible second copy of its prefix.
+    let error = fixture
+        .env
+        .api
+        .create_vpc_prefix(prefix_request(second_prefix_id, isolated_id))
+        .await
+        .expect_err("provider imports prevent isolated prefix reuse");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(
+        error
+            .message()
+            .contains("provider route-target sharing with overlapping VPC"),
+        "{error}"
+    );
+    let prefixes = fixture
+        .env
+        .api
+        .get_vpc_prefixes(Request::new(forge::VpcPrefixGetRequest {
+            vpc_prefix_ids: vec![first_prefix_id, second_prefix_id],
+            deleted: forge::DeletedFilter::Include as i32,
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(prefixes.vpc_prefixes, vec![first_prefix.clone()]);
+    assert_eq!(receipt(&fixture, provider_id).await?, attached);
+
+    // Removing the importer restores ordinary prefix isolation. Recovery must
+    // release that exact VNI before the same provider value can be requested.
+    fixture
+        .env
+        .api
+        .delete_vpc(
+            VpcDeletionRequest::builder()
+                .id(provider_id)
+                .tonic_request(),
+        )
+        .await?;
+    fixture
+        .remote(EXTERNAL_VPC_VNI)
+        .reconcile(attached.allocation_id, &fixture.cancel)
+        .await?;
+    let released = receipt(&fixture, provider_id).await?;
+    assert_eq!(released.state, AllocationState::Released);
+    assert_eq!(released.source, attached.source);
+    let second_prefix = fixture
+        .env
+        .api
+        .create_vpc_prefix(prefix_request(second_prefix_id, isolated_id))
+        .await?
+        .into_inner();
+
+    // Reversing the order exercises VPC admission: both prefixes already exist,
+    // so attachment of a new importer must roll back and cancel its assignment.
+    let rejected_id = VpcId::new();
+    let error = fixture
+        .env
+        .api
+        .create_vpc(provider_request(rejected_id))
+        .await
+        .expect_err("provider sharing cannot be added after prefix reuse");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(
+        error
+            .message()
+            .contains("provider route-target sharing with overlapping VPC"),
+        "{error}"
+    );
+    assert!(
+        fixture
+            .env
+            .api
+            .find_vpcs_by_ids(Request::new(forge::VpcsByIdsRequest {
+                vpc_ids: vec![rejected_id],
+            }))
+            .await?
+            .into_inner()
+            .vpcs
+            .is_empty()
+    );
+    let cancelling = receipt(&fixture, rejected_id).await?;
+    assert_eq!(cancelling.state, AllocationState::CancelRequested);
+    fixture
+        .remote(EXTERNAL_VPC_VNI)
+        .reconcile(cancelling.allocation_id, &fixture.cancel)
+        .await?;
+    let cancelled = receipt(&fixture, rejected_id).await?;
+    assert_eq!(cancelled.state, AllocationState::Cancelled);
+    assert_eq!(cancelled.source, cancelling.source);
+    assert_eq!(fixture.provider.local.provisioned_count(), 0);
+    let mut prefixes = fixture
+        .env
+        .api
+        .get_vpc_prefixes(Request::new(forge::VpcPrefixGetRequest {
+            vpc_prefix_ids: vec![first_prefix_id, second_prefix_id],
+            deleted: forge::DeletedFilter::Include as i32,
+        }))
+        .await?
+        .into_inner()
+        .vpc_prefixes;
+    prefixes.sort_by_key(|prefix| prefix.id);
+    let mut expected = vec![first_prefix, second_prefix];
+    expected.sort_by_key(|prefix| prefix.id);
+    assert_eq!(prefixes, expected);
     fixture.stop().await
 }
 
@@ -720,7 +1244,9 @@ async fn configured_vpcs_converge_on_one_name(database: PgPool) -> eyre::Result<
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await?;
-    db::vpc::lock_initial_name(&mut blocker, "concurrent-initial").await?;
+    // Both reservations finish before final routing/name admission. The routing
+    // lock now serializes completion before either startup takes the name lock.
+    db::tenant_prefix_overlap::lock_checks(&mut blocker).await?;
     let (first, second) = {
         let creation = async {
             tokio::join!(
@@ -730,8 +1256,8 @@ async fn configured_vpcs_converge_on_one_name(database: PgPool) -> eyre::Result<
         };
         tokio::pin!(creation);
         tokio::select! {
-            result = &mut creation => panic!("creation bypassed the final name lock: {result:?}"),
-            _ = wait_for_blocked_queries(&fixture.env.pool, blocker_pid, "initial-vpc:", 2) => {}
+            result = &mut creation => panic!("creation bypassed final routing admission: {result:?}"),
+            _ = wait_for_blocked_queries(&fixture.env.pool, blocker_pid, "tenant_prefix_overlap:checks", 2) => {}
         }
         assert_eq!(fixture.provider.local.provisioned_count(), 2);
         blocker.commit().await?;
@@ -1832,12 +2358,14 @@ async fn remote_routing_admission_deadline_precedes_provider_work(
     fixture.stop().await
 }
 
-/// Routing rejects provider policy at its caller boundary, then recovers the unused value.
+/// Routing attaches provider policy with the destination assignment. Switching
+/// back leaves that assignment retained, but it must not affect active routing.
 #[crate::sqlx_test]
-async fn remote_routing_rejects_provider_policy_before_attachment(
+async fn remote_routing_uses_only_the_active_assignment_policy(
     database: PgPool,
 ) -> eyre::Result<()> {
-    // Only the destination is remote, so creating the source remains supported.
+    // Only the internal pool supplies policy, so the retained assignment is
+    // distinguishable from the Integrated assignment after switching back.
     let mut fixture = RemotePoolFixture::start_with(
         database,
         &VPC_POOLS[..1],
@@ -1871,7 +2399,8 @@ async fn remote_routing_rejects_provider_policy_before_attachment(
             .vni
             .expect("source VPC VNI"),
     )?;
-    let error = fixture
+    assert!(resolved_route_targets(&fixture, id).await?.is_none());
+    let forward = fixture
         .env
         .api
         .change_vpc_routing_profile(Request::new(forge::VpcChangeRoutingProfileRequest {
@@ -1880,46 +2409,46 @@ async fn remote_routing_rejects_provider_policy_before_attachment(
             routing_profile_type: "INTERNAL".into(),
             vni: None,
         }))
-        .await
-        .expect_err("routing cannot apply provider policy");
-    assert_eq!(error.code(), Code::FailedPrecondition);
-    assert!(
-        error
-            .message()
-            .contains("provider route-target policy is not supported"),
-        "{error}"
-    );
-    let current = fixture
-        .env
-        .api
-        .find_vpcs_by_ids(Request::new(forge::VpcsByIdsRequest { vpc_ids: vec![id] }))
         .await?
         .into_inner();
-    assert_eq!(current.vpcs, vec![before]);
-    let mut txn = fixture.env.pool.txn_begin().await?;
-    assert_eq!(
-        db::resource_pool::find_owned_allocation(
-            &fixture.env.common_pools.ethernet.pool_external_vpc_vni,
-            &mut txn,
-            OwnerType::Vpc,
-            &id.to_string()
-        )
-        .await?,
-        Some(source_vni)
-    );
-    txn.commit().await?;
-    let unused = receipt(&fixture, id).await?;
-    assert_eq!(unused.state, AllocationState::CancelRequested);
-    assert_eq!(fixture.provider.local.provisioned_count(), 1);
+    let attached = receipt(&fixture, id).await?;
+    assert_eq!(attached.state, AllocationState::Attached);
+    let resolved = resolved_route_targets(&fixture, id)
+        .await?
+        .expect("active provider policy");
+    let own = rpc::common::RouteTarget {
+        asn: fixture.env.config.datacenter_asn,
+        vni: Some(forward.active_vni),
+        vni_self: false,
+    };
+    assert_eq!(resolved.imports, vec![own]);
+    assert_eq!(resolved.exports, vec![own]);
+    assert!(resolved.import_automatically);
+
+    // The original Integrated ownership survives the first change. A return
+    // to it must remove policy from DPU output without releasing either VNI.
+    let restored = fixture
+        .env
+        .api
+        .change_vpc_routing_profile(Request::new(forge::VpcChangeRoutingProfileRequest {
+            id: Some(id),
+            if_version_match: Some(forward.version),
+            routing_profile_type: "EXTERNAL".into(),
+            vni: Some(source_vni as u32),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(restored.active_vni, source_vni as u32);
     fixture
-        .remote(VPC_VNI)
-        .reconcile(unused.allocation_id, &fixture.cancel)
+        .initialize(PoolDefinitionSource::SeedConfiguration)
         .await?;
-    assert_eq!(
-        receipt(&fixture, id).await?.state,
-        AllocationState::Cancelled
-    );
-    assert_eq!(fixture.provider.local.provisioned_count(), 0);
+    fixture
+        .provider
+        .allocation_unavailable
+        .store(true, Ordering::SeqCst);
+    assert!(resolved_route_targets(&fixture, id).await?.is_none());
+    assert_eq!(receipt(&fixture, id).await?, attached);
+    assert_eq!(fixture.provider.local.provisioned_count(), 1);
     fixture.stop().await
 }
 
@@ -3024,5 +3553,290 @@ async fn vpc_creation_cancellation_checks_older_releases(database: PgPool) -> ey
         AllocationState::Released
     );
     assert_eq!(fixture.provider.local.provisioned_count(), 0);
+    fixture.stop().await
+}
+
+/// Placement uses the selected DPU's reported capability; config delivery checks
+/// the current caller so first-fetch bootstrap and later downgrades are safe.
+#[crate::sqlx_test]
+async fn provider_route_targets_require_capability_for_placement_and_delivery(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let target = v1::RouteTarget {
+        asn: 64512,
+        vni: 701,
+    };
+    let mut fixture = vpc_fixture(
+        database,
+        Some(v1::RouteTargetPolicy {
+            mode: v1::RouteTargetMode::PreserveGenerated as i32,
+            imports: Some(v1::RouteTargets {
+                values: vec![target],
+            }),
+            exports: Some(v1::RouteTargets {
+                values: vec![target],
+            }),
+            peer_identity: vec![],
+        }),
+    )
+    .await?;
+    let tenant = "route-target-placement";
+    create_tenant(&fixture, tenant, "INTERNAL").await?;
+    let segment_id = fixture
+        .env
+        .create_vpc_and_tenant_segment_with_vpc_details(
+            VpcCreationRequest::builder(tenant)
+                .network_virtualization_type(forge::VpcVirtualizationType::Fnn as i32)
+                .routing_profile_type("INTERNAL")
+                .rpc(),
+        )
+        .await;
+    // The VNI-only fixture omits discovery networks; host creation needs the
+    // ordinary BMC and DPU DHCP topology before it can report capabilities.
+    fixture.env.admin_segments.push(
+        crate::test_support::network_segment::create_admin_network_segment(&fixture.env.api).await,
+    );
+    fixture.env.underlay_segment = Some(
+        crate::test_support::network_segment::create_underlay_network_segment(&fixture.env.api)
+            .await,
+    );
+    fixture.env.run_network_segment_controller_iteration().await;
+    fixture.env.run_network_segment_controller_iteration().await;
+    let host = api_fixtures::create_managed_host(&fixture.env).await;
+    let dpu_id = host.dpu().id;
+    let config_request = forge::ManagedHostNetworkConfigRequest {
+        dpu_machine_id: Some(dpu_id),
+        supports_vpc_route_targets: false,
+    };
+
+    // The fixture reports the legacy default, so ordinary Admin configuration
+    // must remain available before any provider-dependent placement exists.
+    let admin = fixture
+        .env
+        .api
+        .get_managed_host_network_config(Request::new(config_request.clone()))
+        .await?
+        .into_inner();
+    assert!(admin.use_admin_network);
+    assert!(
+        admin
+            .admin_interface
+            .expect("Admin interface")
+            .vpc_route_targets
+            .is_none()
+    );
+    assert!(
+        !host
+            .dpu()
+            .db_machine(&fixture.env.pool)
+            .await
+            .network_status_observation
+            .as_ref()
+            .expect("DPU status")
+            .supports_vpc_route_targets
+    );
+    let allocation_request = forge::InstanceAllocationRequest {
+        machine_id: Some(host.host().id),
+        config: Some(forge::InstanceConfig {
+            tenant: Some(forge::TenantConfig {
+                tenant_organization_id: tenant.into(),
+                ..default_tenant_config()
+            }),
+            os: Some(default_os_config()),
+            network: Some(single_interface_network_config(segment_id)),
+            ..Default::default()
+        }),
+        metadata: Some(rpc::Metadata {
+            name: "route-target-placement".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let error = fixture
+        .env
+        .api
+        .allocate_instance(Request::new(allocation_request.clone()))
+        .await
+        .expect_err("an older target must reject provider-dependent placement");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains("provider route-target support"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM instances WHERE machine_id = $1",)
+            .bind(host.host().id)
+            .fetch_one(&fixture.env.pool)
+            .await?,
+        0
+    );
+
+    // A real status report enables the same public allocation request. The
+    // resulting persisted instance must reference the originally requested segment.
+    let capable_status = forge::DpuNetworkStatus {
+        dpu_machine_id: Some(dpu_id),
+        dpu_agent_version: Some(api_fixtures::dpu::TEST_DPU_AGENT_VERSION.into()),
+        supports_vpc_route_targets: true,
+        network_config_version: Some(admin.managed_host_config_version),
+        dpu_health: Some(rpc::health::HealthReport {
+            source: "forge-dpu-agent".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    fixture
+        .env
+        .api
+        .record_dpu_network_status(Request::new(capable_status.clone()))
+        .await?;
+    let instance = fixture
+        .env
+        .api
+        .allocate_instance(Request::new(allocation_request))
+        .await?
+        .into_inner();
+    let saved = db::instance::find_by_id(&fixture.env.pool, instance.id.expect("instance ID"))
+        .await?
+        .expect("committed instance");
+    assert_eq!(
+        saved.config.network.interfaces[0].network_segment_id,
+        Some(segment_id)
+    );
+
+    // Select Tenant mode without a controller round that would replace the
+    // deliberately controlled capability report with the legacy fixture report.
+    let mut txn = fixture.env.pool.txn_begin().await?;
+    let machine = host.host().db_machine(&mut txn).await;
+    let mut network = machine.network_config.value.clone();
+    network.use_admin_network = Some(false);
+    assert_eq!(
+        db::machine::try_update_network_config(
+            &mut txn,
+            &host.host().id,
+            machine.network_config.version,
+            &network,
+        )
+        .await?,
+        db::ConditionalWrite::Applied(())
+    );
+    txn.commit().await?;
+    // A previous capable report cannot authorize delivery to an older caller.
+    let error = fixture
+        .env
+        .api
+        .get_managed_host_network_config(Request::new(config_request.clone()))
+        .await
+        .expect_err("the config request must advertise support");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let capable_request = forge::ManagedHostNetworkConfigRequest {
+        supports_vpc_route_targets: true,
+        ..config_request.clone()
+    };
+    let delivered = fixture
+        .env
+        .api
+        .get_managed_host_network_config(Request::new(capable_request.clone()))
+        .await?
+        .into_inner();
+    assert!(!delivered.use_admin_network);
+    assert_eq!(delivered.tenant_interfaces.len(), 1);
+    let targets = delivered.tenant_interfaces[0]
+        .vpc_route_targets
+        .as_ref()
+        .expect("provider targets reach the public DPU configuration");
+    let provider_target = rpc::common::RouteTarget {
+        asn: 64512,
+        vni: Some(701),
+        vni_self: false,
+    };
+    assert!(targets.imports.contains(&provider_target));
+    assert!(targets.exports.contains(&provider_target));
+
+    // A later routing edit must require a new host-group acknowledgement even
+    // though the instance's interface set did not change.
+    fixture
+        .env
+        .api
+        .record_dpu_network_status(Request::new(forge::DpuNetworkStatus {
+            network_config_version: Some(delivered.managed_host_config_version.clone()),
+            ..capable_status.clone()
+        }))
+        .await?;
+    let vpc_id: VpcId = sqlx::query_scalar("SELECT vpc_id FROM network_segments WHERE id = $1")
+        .bind(segment_id)
+        .fetch_one(&fixture.env.pool)
+        .await?;
+    fixture
+        .env
+        .api
+        .update_vpc(Request::new(forge::VpcUpdateRequest {
+            id: Some(vpc_id),
+            routing_profile_overrides: Some(forge::VpcRoutingProfileOverrides {
+                route_target_imports: Some(rpc::common::RouteTargets {
+                    values: vec![rpc::common::RouteTarget {
+                        vni: Some(702),
+                        ..provider_target
+                    }],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await?;
+    let updated = host.dpu().db_machine(&fixture.env.pool).await;
+    assert_ne!(
+        updated.network_config.version.to_string(),
+        delivered.managed_host_config_version
+    );
+    assert_eq!(
+        updated
+            .network_status_observation
+            .as_ref()
+            .expect("retained report")
+            .network_config_version
+            .map(|version| version.to_string()),
+        Some(delivered.managed_host_config_version),
+    );
+
+    // An upgraded agent can fetch its first config before it has sent a capable
+    // status report. Fetching does not itself rewrite the placement observation.
+    fixture
+        .env
+        .api
+        .record_dpu_network_status(Request::new(forge::DpuNetworkStatus {
+            supports_vpc_route_targets: false,
+            ..capable_status
+        }))
+        .await?;
+    let bootstrap = fixture
+        .env
+        .api
+        .get_managed_host_network_config(Request::new(capable_request))
+        .await?
+        .into_inner();
+    assert!(bootstrap.tenant_interfaces[0].vpc_route_targets.is_some());
+    assert!(
+        !host
+            .dpu()
+            .db_machine(&fixture.env.pool)
+            .await
+            .network_status_observation
+            .expect("retained placement observation")
+            .supports_vpc_route_targets
+    );
+    // The unsupported caller still fails without changing its instance or grant.
+    let error = fixture
+        .env
+        .api
+        .get_managed_host_network_config(Request::new(config_request))
+        .await
+        .expect_err("configuration must not silently drop provider policy");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains("provider VPC route targets"));
+    assert_eq!(
+        db::instance::find_by_id(&fixture.env.pool, saved.id)
+            .await?
+            .expect("instance remains allocated")
+            .config
+            .network,
+        saved.config.network
+    );
     fixture.stop().await
 }

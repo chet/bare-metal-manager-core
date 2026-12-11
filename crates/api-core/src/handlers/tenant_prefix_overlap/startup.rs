@@ -62,6 +62,7 @@ pub(crate) async fn validate_retained_state_in_transaction(
     txn: &mut PgConnection,
 ) -> CarbideResult<()> {
     super::super::site_prefix::validate_retained_isolation(api, txn).await?;
+    crate::vpc_route_targets::validate_routing(api, txn, &[]).await?;
     let duplicate_vpc_ids = db::tenant_prefix_overlap::find_duplicate_vpc_ids(
         &mut *txn,
         api.runtime_config.tenant_prefix_overlap_enabled,

@@ -298,6 +298,27 @@ fn route_target_from_rpc(
     Ok(target)
 }
 
+/// Converts complete Core membership without reconstructing generated or peer targets.
+impl TryFrom<&rpc::VpcRouteTargets> for nvue::VpcRouteTargets {
+    type Error = eyre::Report;
+
+    fn try_from(targets: &rpc::VpcRouteTargets) -> Result<Self, Self::Error> {
+        Ok(Self {
+            imports: targets
+                .imports
+                .iter()
+                .map(route_target_from_rpc)
+                .collect::<eyre::Result<_>>()?,
+            exports: targets
+                .exports
+                .iter()
+                .map(route_target_from_rpc)
+                .collect::<eyre::Result<_>>()?,
+            import_automatically: targets.import_automatically,
+        })
+    }
+}
+
 /// Converts a concrete RPC routing profile while rejecting Core-owned symbolic values.
 impl TryFrom<&rpc::RoutingProfile> for nvue::RoutingProfile {
     type Error = eyre::Report;
@@ -678,6 +699,11 @@ fn render_nvue(
                     nc.vpc_peer_vnis_authoritative,
                     &admin_interface.vpc_peer_vnis,
                 ),
+                vpc_route_targets: admin_interface
+                    .vpc_route_targets
+                    .as_ref()
+                    .map(nvue::VpcRouteTargets::try_from)
+                    .transpose()?,
                 svi_ip: admin_interface.svi_ip.clone(),
                 tenant_vrf_loopback_ip: tenant_vrf_loopback_ip(admin_interface).map(str::to_owned),
                 network_security_group_id: None, // NSGs are not applied on the admin network.
@@ -767,6 +793,11 @@ fn render_nvue(
                     nc.vpc_peer_vnis_authoritative,
                     &net.vpc_peer_vnis,
                 ),
+                vpc_route_targets: net
+                    .vpc_route_targets
+                    .as_ref()
+                    .map(nvue::VpcRouteTargets::try_from)
+                    .transpose()?,
                 svi_ip: net.svi_ip.clone(),
                 tenant_vrf_loopback_ip: tenant_vrf_loopback_ip(net).map(str::to_owned),
                 network_security_group_id: net
@@ -4993,6 +5024,7 @@ esac
                     vpc_peer_vnis: vpc_peer_vnis.clone(),
                     vpc_routing_profile: Some(routing_profile.clone()),
                     interface_routing_profile: None,
+                    vpc_route_targets: None,
                     network_security_group: network_security_group.clone(),
                     mtu: Some(9_000), // Match the fixed DPF/CNI service MTU.
                     link_prefix: (*link_prefix).to_string(),
@@ -5207,6 +5239,56 @@ esac
             )
         );
         assert!(!root.join("pending.yaml").exists());
+        Ok(())
+    }
+
+    /// Host and service RPC descriptions must render one authoritative policy, and a
+    /// conflicting service description must fail before configuration publication.
+    #[tokio::test]
+    async fn resolved_route_targets_reach_shared_host_and_service_vrf() -> eyre::Result<()> {
+        let mut config = netconf(
+            VpcVirtualizationType::Fnn,
+            32,
+            24,
+            false,
+            None,
+            false,
+            false,
+        );
+        add_service_slot(&mut config, &["10.217.5.168/31"], Some(1), None, false);
+        let target = rpc_common::RouteTarget {
+            asn: 64512,
+            vni: Some(900),
+            vni_self: false,
+        };
+        let resolved = rpc::VpcRouteTargets {
+            imports: vec![target],
+            exports: vec![target],
+            import_automatically: false,
+        };
+        // Repeat the Core result on both ports that share this VPC. Legacy VNIs
+        // and profile additions remain in the fixture and must not be appended.
+        config.tenant_interfaces[1].vpc_route_targets = Some(resolved.clone());
+        config.service_interfaces[0].vpc_route_targets = Some(resolved);
+
+        let output = render_startup_yaml(&config).await?;
+        let documents: serde_yaml::Value = serde_yaml::from_str(&output)?;
+        let bgp = &documents.as_sequence().expect("NVUE YAML documents")[1]["set"]["vrf"]["vpc_1025186"]
+            ["router"]["bgp"];
+        let targets = serde_yaml::from_str::<serde_yaml::Value>("'64512:900': {}")?;
+        assert_eq!(bgp["route-import"]["from-evpn"]["route-target"], targets);
+        assert_eq!(bgp["route-export"]["to-evpn"]["route-target"], targets);
+
+        // A missing authoritative result on one port cannot fall back to generated
+        // membership while another port requests replacement for the same VRF.
+        config.service_interfaces[0].vpc_route_targets = None;
+        let error = render_startup_yaml(&config)
+            .await
+            .expect_err("conflicting shared VPC policy must fail");
+        assert!(
+            format!("{error:#}").contains("inconsistent state"),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -7718,6 +7800,7 @@ esac
             ipv6_interface_config: None,
             vpc_routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
             addresses: vec![],
         };
         assert_eq!(admin_interface.svi_ip, None);
@@ -7802,6 +7885,7 @@ esac
                     }],
                 }),
                 interface_routing_profile: None,
+                vpc_route_targets: None,
                 addresses: vec![],
             },
             rpc::FlatInterfaceConfig {
@@ -8009,6 +8093,7 @@ esac
                     }],
                 }),
                 interface_routing_profile: None,
+                vpc_route_targets: None,
                 addresses: vec![],
             },
         ];
@@ -8296,6 +8381,7 @@ esac
             vpc_peer_vnis: vec![],
             routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
             is_l2_segment: true,
             is_service: false,
             ipv6_port_config: None,
@@ -8774,6 +8860,7 @@ esac
             ipv6_interface_config: None,
             vpc_routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
             addresses: vec![
                 rpc::InterfaceAddressConfig {
                     address_family: rpc::AddressFamily::V4.into(),
@@ -8831,6 +8918,7 @@ esac
                 ipv6_interface_config: None,
                 vpc_routing_profile: None,
                 interface_routing_profile: None,
+                vpc_route_targets: None,
                 addresses: vec![],
             },
             rpc::FlatInterfaceConfig {
@@ -8860,6 +8948,7 @@ esac
                 ipv6_interface_config: None,
                 vpc_routing_profile: None,
                 interface_routing_profile: None,
+                vpc_route_targets: None,
                 addresses: vec![rpc::InterfaceAddressConfig {
                     address_family: rpc::AddressFamily::V6.into(),
                     ip: "2001:db8:185::1".to_string(),

@@ -65,11 +65,15 @@ pub struct DpuLinkStatusObservation {
 }
 
 /// The network status that was last reported by the networking subsystem
-/// Stored in a Postgres JSON field so new fields have to be Option until fully deployed
+/// Stored in a Postgres JSON field, so new fields need a default for older observations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineNetworkStatusObservation {
     pub machine_id: DpuMachineId,
     pub agent_version: Option<String>,
+    /// Whether the reporting agent applies Core's explicit VPC route targets.
+    /// Missing reports are unsupported; each fresh report replaces this capability.
+    #[serde(default)]
+    pub supports_vpc_route_targets: bool,
     pub observed_at: DateTime<Utc>,
     pub network_config_version: Option<ConfigVersion>,
     pub client_certificate_expiry: Option<i64>,
@@ -261,6 +265,7 @@ mod tests {
         MachineNetworkStatusObservation {
             machine_id: machine_id(),
             agent_version: None,
+            supports_vpc_route_targets: false,
             observed_at: observed_at(),
             network_config_version,
             client_certificate_expiry: None,
@@ -272,25 +277,24 @@ mod tests {
         }
     }
 
-    /// Reads machine JSON without service observations so rolling upgrades retain old reports
-    /// without inventing evidence that hidden service interfaces were reconciled.
+    /// Reads older machine JSON without inventing service acknowledgements or routing support.
     #[test]
-    fn legacy_network_status_has_no_service_vpc_observation() {
-        // Remove the new field to construct the serialized predecessor contract explicitly.
+    fn legacy_network_status_has_no_service_or_route_target_evidence() {
+        // Remove both fields to construct the serialized predecessor contract explicitly.
         let expected = network_status(None, None);
         let mut legacy = serde_json::to_value(&expected).expect("serialize machine observation");
-        legacy
-            .as_object_mut()
-            .expect("machine JSON object")
-            .remove("service_vpc_network_observation");
+        let fields = legacy.as_object_mut().expect("machine JSON object");
+        fields.remove("service_vpc_network_observation");
+        fields.remove("supports_vpc_route_targets");
 
         // Deserialize the predecessor JSON through the type read from machine persistence.
         let restored: MachineNetworkStatusObservation =
             serde_json::from_value(legacy).expect("read legacy machine observation");
 
-        // Missing service metadata must leave every retained machine field readable and unchanged.
+        // Missing metadata leaves the retained fields readable without authorizing new behavior.
         assert_eq!(restored, expected);
         assert!(restored.service_vpc_network_observation.is_none());
+        assert!(!restored.supports_vpc_route_targets);
     }
 
     fn network_observation(

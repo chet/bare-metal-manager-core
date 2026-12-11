@@ -61,6 +61,7 @@ async fn update_network_status_observation(
     let _ = env
         .api
         .record_dpu_network_status(tonic::Request::new(rpc::forge::DpuNetworkStatus {
+            supports_vpc_route_targets: false,
             instance_id: Some(*instance_id),
             observed_at: Some(SystemTime::now().into()),
             interfaces: vec![rpc::forge::InstanceInterfaceStatusObservation {
@@ -1090,6 +1091,7 @@ async fn tenant_prefix_overlap_allows_nsg_policy_but_rejects_routing_expansion(
     config.default_tenant_routing_profile_type = "INTERNAL".to_string();
     config.network_security_group.stateful_acls_enabled = true;
     let fnn = FnnConfig {
+        allow_provider_route_target_replacement: false,
         admin_vpc: None,
         common_internal_route_target: None,
         additional_route_target_imports: vec![],

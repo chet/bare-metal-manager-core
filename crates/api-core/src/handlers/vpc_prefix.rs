@@ -194,6 +194,10 @@ pub(super) async fn validate_overlap_vni(
     txn: &mut PgConnection,
     vpc: &Vpc,
 ) -> CarbideResult<()> {
+    // Provider sharing is not evidence that overlapping address spaces are isolated.
+    if crate::vpc_route_targets::has_policy(txn, vpc).await? {
+        return Err(super::tenant_prefix_overlap::overlap_error());
+    }
     let owner_id = vpc.id.to_string();
     if api
         .resource_pool_registry
@@ -478,6 +482,10 @@ pub(crate) async fn create(
     let vpc_prefix = db::persist(new_prefix, expected_vpc_version, &mut txn).await?;
     let vpc_prefix_id = vpc_prefix.id;
     let vpc_prefix_network = vpc_prefix.config.prefix;
+
+    // A provider import can expose this newly reused space without a peering.
+    // Check the persisted candidate before the prefix transaction commits.
+    crate::vpc_route_targets::validate_routing(api, &mut txn, &[vpc_prefix.vpc_id]).await?;
 
     // Associate all of the network segment prefixes with the new VPC prefix.
     for mut segment_prefix in segment_prefixes {

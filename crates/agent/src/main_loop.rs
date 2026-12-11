@@ -1171,6 +1171,7 @@ impl LinuxAgentPlatform<'_> {
             dpu_machine_id: Some(self.machine_id),
             dpu_health: None,
             dpu_agent_version: Some(self.build_version.clone()),
+            supports_vpc_route_targets: true,
             observed_at: None, // None makes carbide-api set it on receipt
             network_config_version: None,
             instance_config_version: None,

@@ -156,6 +156,15 @@ pub struct RouteTargets<T> {
     pub import_automatically: bool,
 }
 
+/// Whether the assignment keeps NICo's own target and automatic import membership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneratedRouteTargets {
+    /// Preserve the existing generated own target in both directions.
+    Preserve,
+    /// Use explicit policy without generated own targets or automatic imports.
+    Replace,
+}
+
 impl<T> RouteTargetContributions<'_, T> {
     /// Returns whether a profile or site adds targets beyond the VPC and its peers.
     /// Even a configured target equal to the VPC's own target counts: Core's
@@ -174,17 +183,37 @@ impl<T: Clone> RouteTargetContributions<'_, T> {
     /// profile; imports are own, peers, profile, site, then automatic imports.
     /// Reordering the output would rewrite the agent's saved NVUE configuration.
     pub fn compose(&self, own: T, peer_imports: &[T]) -> RouteTargets<T> {
+        self.compose_with_provider(own, peer_imports, &[], &[], GeneratedRouteTargets::Preserve)
+    }
+
+    /// Appends provider targets while retaining configured sources and peer imports.
+    /// The caller validates replacement permission and required direction presence.
+    /// Replacement removes only generated membership, including automatic imports.
+    pub fn compose_with_provider(
+        &self,
+        own: T,
+        peer_imports: &[T],
+        provider_imports: &[T],
+        provider_exports: &[T],
+        generated: GeneratedRouteTargets,
+    ) -> RouteTargets<T> {
+        let generated_own = (generated == GeneratedRouteTargets::Preserve).then_some(own);
         RouteTargets {
-            imports: std::iter::once(own.clone())
+            imports: generated_own
+                .clone()
+                .into_iter()
                 .chain(peer_imports.iter().cloned())
                 .chain(self.profile_imports.iter().cloned())
                 .chain(self.site_imports.iter().cloned())
+                .chain(provider_imports.iter().cloned())
                 .collect(),
-            exports: std::iter::once(own)
+            exports: generated_own
+                .into_iter()
                 .chain(self.common_export.cloned())
                 .chain(self.profile_exports.iter().cloned())
+                .chain(provider_exports.iter().cloned())
                 .collect(),
-            import_automatically: true,
+            import_automatically: generated == GeneratedRouteTargets::Preserve,
         }
     }
 }

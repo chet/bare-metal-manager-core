@@ -254,6 +254,11 @@ pub(super) fn validate_and_build_ports(
                 } else {
                     Vec::new()
                 },
+                vpc_route_targets: interface
+                    .vpc_route_targets
+                    .as_ref()
+                    .map(nvue::VpcRouteTargets::try_from)
+                    .transpose()?,
                 svi_ip: None,
                 tenant_vrf_loopback_ip: interface.tenant_vrf_loopback_ip,
                 is_l2_segment: false,
@@ -376,6 +381,9 @@ fn validate_service_interface_fields(
     }
     if let Some(profile) = interface.vpc_routing_profile.as_ref() {
         validate_routing_profile(profile)?;
+    }
+    if let Some(targets) = interface.vpc_route_targets.as_ref() {
+        nvue::VpcRouteTargets::try_from(targets)?;
     }
     if let Some(profile) = interface.interface_routing_profile.as_ref() {
         validate_prefix_entries(
@@ -523,7 +531,8 @@ fn validate_shared_host_vpc_state(
             host_prefixes == service_prefixes
                 && host_peer_prefixes == service_peer_prefixes
                 && host_peer_vnis == service_peer_vnis
-                && host_profile == service_profile,
+                && host_profile == service_profile
+                && host.vpc_route_targets == service.vpc_route_targets,
             "host and service ports describe inconsistent state for VNI {}",
             service.vpc_vni
         );

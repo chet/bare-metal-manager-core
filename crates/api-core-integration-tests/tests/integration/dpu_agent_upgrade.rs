@@ -63,6 +63,7 @@ async fn report_agent_version(
 ) -> Result<(), tonic::Status> {
     env.api()
         .record_dpu_network_status(tonic::Request::new(rpc::DpuNetworkStatus {
+            supports_vpc_route_targets: false,
             dpu_machine_id: Some(dpu_machine_id),
             dpu_agent_version: agent_version.map(str::to_string),
             observed_at: None,
@@ -227,6 +228,7 @@ async fn test_upgrade_check(db_pool: PgPool) -> Result<(), eyre::Report> {
         .get_managed_host_network_config(tonic::Request::new(
             rpc::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(dpu_machine_id),
+                ..Default::default()
             },
         ))
         .await?
@@ -237,6 +239,7 @@ async fn test_upgrade_check(db_pool: PgPool) -> Result<(), eyre::Report> {
     let network_config_version = response.managed_host_config_version.clone();
     env.api()
         .record_dpu_network_status(tonic::Request::new(rpc::DpuNetworkStatus {
+            supports_vpc_route_targets: false,
             dpu_machine_id: Some(dpu_machine_id),
             // BEGIN This is the important line for this test
             dpu_agent_version: Some("v2023.06-rc2-1-gc5c05de3".to_string()),
@@ -524,6 +527,7 @@ async fn test_dpu_agent_version_staleness(db_pool: PgPool) -> Result<(), eyre::R
         .get_managed_host_network_config(tonic::Request::new(
             rpc::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(mh.first_dpu().id),
+                ..Default::default()
             },
         ))
         .await?
@@ -613,6 +617,7 @@ impl TestManagedHostDpuAgentExt for TestManagedHost {
         test_env
             .api()
             .record_dpu_network_status(tonic::Request::new(rpc::DpuNetworkStatus {
+                supports_vpc_route_targets: false,
                 dpu_machine_id: Some(self.first_dpu().id),
                 dpu_agent_version: agent_version.map(Into::into),
                 observed_at: None,

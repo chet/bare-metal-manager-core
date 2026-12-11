@@ -865,6 +865,7 @@ mod tests {
             "192.0.2.0/24".parse().unwrap(),
         ];
         config.fnn = Some(FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],

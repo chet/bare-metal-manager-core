@@ -281,6 +281,38 @@ pub async fn attached_for_owner_slot(
     Ok(allocations.into_iter().next())
 }
 
+/// Reads attached remote assignments for several owners without locking them.
+/// Keeps every matching pool and generation, including retained inactive values;
+/// callers must select the assignment matching their entity's active value.
+/// Pending and cleanup requests are excluded. An empty owner list returns no rows.
+/// Results are ordered by owner, pool, and allocation ID; this query does not
+/// establish a snapshot with separate entity reads or reserve ownership for a write.
+pub async fn attached_for_owners_slot(
+    db: impl DbReader<'_>,
+    owner_type: OwnerType,
+    owner_ids: &[String],
+    slot: &str,
+) -> Result<Vec<ResourcePoolAllocation>, DatabaseError> {
+    let query = "SELECT allocation_id, pool_name, owner_type, owner_id, state,
+        created_at, updated_at, integrated_resource_id, value, value_type,
+        auto_assign, allocated_at, binding_id, remote_request, result
+        FROM resource_pool_allocations
+        WHERE binding_id IS NOT NULL AND state = 'attached' AND owner_type = $1
+          AND public.digest(owner_id, 'sha256') IN (
+              SELECT public.digest(owner_id, 'sha256') FROM unnest($2::text[]) AS owners(owner_id)
+          )
+          AND public.digest(remote_request->>'slot', 'sha256') = public.digest($3::text, 'sha256')
+          AND owner_id = ANY($2) AND remote_request->>'slot' = $3
+        ORDER BY owner_id, pool_name, allocation_id";
+    sqlx::query_as(query)
+        .bind(owner_type.to_string())
+        .bind(owner_ids)
+        .bind(slot)
+        .fetch_all(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 // `begin` must also see an Integrated row with this UUID to reject its reuse.
 async fn load_allocation(
     db: impl DbReader<'_>,

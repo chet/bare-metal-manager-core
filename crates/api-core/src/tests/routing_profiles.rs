@@ -340,6 +340,7 @@ async fn routing_profiles_absent_or_empty_config(pool: sqlx::PgPool) {
     for fnn in [
         None,
         Some(FnnConfig {
+            allow_provider_route_target_replacement: false,
             // The inline admin profile is not a named inventory entry.
             admin_vpc: Some(AdminFnnConfig {
                 enabled: true,

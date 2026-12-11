@@ -98,6 +98,7 @@ pub(crate) async fn create(
         vec![]
     };
     let vpc_peering = db::create(&mut txn, vpc_id, peer_vpc_id, id).await?;
+    crate::vpc_route_targets::validate_routing(api, &mut txn, &[vpc_id, peer_vpc_id]).await?;
 
     if checks_required {
         // Only these two receivers gain a source. Peers do not re-export

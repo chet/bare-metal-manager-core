@@ -82,6 +82,7 @@ mod site_prefix_controller;
 mod storage;
 mod vpc_dpu_loopback;
 mod vpc_peering_controller;
+mod vpc_route_targets;
 
 #[cfg(any(test, feature = "test-support"))]
 // Dependents compile these fixtures with the `test-support` feature in ordinary library builds.

@@ -41,7 +41,10 @@ pub(super) async fn network(
             );
             let network_config = api_client
                 .0
-                .get_managed_host_network_config(query.machine_id)
+                .get_managed_host_network_config(::rpc::forge::ManagedHostNetworkConfigRequest {
+                    dpu_machine_id: Some(query.machine_id),
+                    supports_vpc_route_targets: true,
+                })
                 .await?;
             if format == OutputFormat::Json {
                 println!("{}", serde_json::ser::to_string_pretty(&network_config)?);

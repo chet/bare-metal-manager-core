@@ -2364,6 +2364,7 @@ async fn provider_string_indexes_preserve_allocations_with_a_live_writer(
 /// Owner retries need the greatest saved generation even after cleanup or a pool
 /// change; lexical ordering would choose generation 9 over generation 10.
 /// An attached lookup also locks its row until owner removal can request release.
+/// Read-only batches retain both attached pools without taking those locks.
 #[crate::sqlx_test]
 async fn owner_slot_lookup_keeps_terminal_generations_across_pools(
     pool: PgPool,
@@ -2429,8 +2430,9 @@ async fn owner_slot_lookup_keeps_terminal_generations_across_pools(
     attach_assignment(&pool, other_slot.request_id, &authority, &assignment()).await?;
     // Another owner or entity type must not supply this owner's generation or
     // attached assignment, even when its generation is greater.
+    let other_vpc_id = Uuid::new_v4().to_string();
     for (owner_type, owner_id) in [
-        (OwnerType::Vpc, Uuid::new_v4().to_string()),
+        (OwnerType::Vpc, other_vpc_id.clone()),
         (OwnerType::Machine, current.owner.owner_id.clone()),
     ] {
         let mut other_owner = current.clone();
@@ -2441,7 +2443,15 @@ async fn owner_slot_lookup_keeps_terminal_generations_across_pools(
         begin(&pool, &other_owner, &authority).await?;
         attach_assignment(&pool, other_owner.request_id, &authority, &assignment()).await?;
     }
-    let granted = assignment();
+    let granted = AllocationAssignment {
+        route_target_policy: Some(ProviderRouteTargetPolicy {
+            mode: ProviderRouteTargetMode::Preserve,
+            imports: None,
+            exports: Some(Vec::new()),
+            peer_identity: Vec::new(),
+        }),
+        ..assignment()
+    };
     attach_assignment(&pool, current.request_id, &authority, &granted).await?;
 
     // An older generation in another pool must not match the attached lookup.
@@ -2457,6 +2467,66 @@ async fn owner_slot_lookup_keeps_terminal_generations_across_pools(
         &retained_assignment,
     )
     .await?;
+
+    // Rendering needs every retained assignment, not only the newest generation.
+    // Preserve direction presence and omit other slots, entity types and owners.
+    let mut reading = pool.txn_begin().await?;
+    let attached = super::attached_for_owners_slot(
+        &mut reading,
+        OwnerType::Vpc,
+        &[current.owner.owner_id.clone()],
+        "vni",
+    )
+    .await?;
+    assert_eq!(
+        attached
+            .iter()
+            .map(|row| row.allocation_id)
+            .collect::<Vec<_>>(),
+        vec![current.request_id, other_pool.request_id],
+    );
+    assert_eq!(
+        saved_result(&attached[0]),
+        Some(&AllocationResult::Allocated(granted.clone())),
+    );
+    assert_eq!(
+        saved_result(&attached[1]),
+        Some(&AllocationResult::Allocated(retained_assignment.clone())),
+    );
+    let batch = super::attached_for_owners_slot(
+        &pool,
+        OwnerType::Vpc,
+        &[current.owner.owner_id.clone(), other_vpc_id.clone()],
+        "vni",
+    )
+    .await?;
+    assert_eq!(batch.len(), 3);
+    assert_eq!(
+        batch
+            .iter()
+            .filter(|row| row.owner_id == other_vpc_id)
+            .count(),
+        1,
+    );
+    assert!(
+        super::attached_for_owners_slot(&pool, OwnerType::Vpc, &[], "vni")
+            .await?
+            .is_empty()
+    );
+
+    // Keeping the read transaction open must not prevent another transaction's
+    // release. Roll the probe back so the existing ownership-lock proof follows.
+    let mut releasing = pool.txn_begin().await?;
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            request_release(&mut releasing, current.request_id, &granted.allocation_id),
+        )
+        .await??,
+        Applied(()),
+    );
+    releasing.rollback().await?;
+    reading.commit().await?;
 
     // The shared scan includes both retained pools, omits terminal and unrelated
     // work, and holds the older assignment until dependent inspection commits.

@@ -508,6 +508,7 @@ fn comparison_security_group_rule(
 #[allow(deprecated)]
 fn comparison_interface(id: &str, vlan_id: u32, vni: u32) -> rpc::FlatInterfaceConfig {
     rpc::FlatInterfaceConfig {
+        vpc_route_targets: None,
         function_type: rpc::InterfaceFunctionType::Physical.into(),
         vlan_id,
         vni,
@@ -677,6 +678,7 @@ fn comparison_service_network_config() -> ManagedHostNetworkConfigResponse {
     .into_iter()
     .map(
         |(identity, link_prefix, mac_address)| rpc::ManagedHostServiceInterfaceConfig {
+            vpc_route_targets: None,
             service_id: format!("10000000-0000-0000-0000-{identity:012}"),
             attachment_id: Some(::rpc::common::Uuid {
                 value: format!("20000000-0000-0000-0000-{identity:012}"),

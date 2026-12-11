@@ -58,6 +58,8 @@ pub(crate) struct AdminNetworkOptions<'a> {
     pub(crate) l3_only: bool,
     pub(crate) booturl: &'a Option<String>,
     pub(crate) routing_profile: Option<&'a FnnRoutingProfileConfig>,
+    pub(crate) fnn_config: Option<&'a FnnConfig>,
+    pub(crate) datacenter_asn: u32,
 }
 
 /// Carries one VPC's fresh routing inputs so host and service interfaces use the same FNN resolution rules.
@@ -69,6 +71,7 @@ pub(crate) struct ResolvedVpcNetworkConfig {
     pub(crate) vpc_peer_prefixes: Vec<String>,
     pub(crate) vpc_peer_vnis: Vec<u32>,
     pub(crate) vpc_routing_profile: Option<rpc::RoutingProfile>,
+    pub(crate) vpc_route_targets: Option<rpc::VpcRouteTargets>,
 }
 
 #[derive(Clone)]
@@ -413,6 +416,8 @@ pub(crate) async fn admin_network(
         l3_only,
         booturl,
         routing_profile: admin_vpc_routing_profile,
+        fnn_config,
+        datacenter_asn,
     } = options;
 
     let admin_segments = db::network_segment::admin(&mut *txn).await?;
@@ -588,6 +593,7 @@ pub(crate) async fn admin_network(
         .into());
     }
 
+    let mut vpc_route_targets = None;
     let (vpc_vni, tenant_vrf_loopback_ip) = if !fnn_enabled_on_admin {
         (0, None)
     } else {
@@ -600,6 +606,15 @@ pub(crate) async fn admin_network(
                     return Err(CarbideError::FindOneReturnedNoResultsError(vpc_id.into()).into());
                 }
                 let vpc = vpcs.remove(0);
+                vpc_route_targets = crate::vpc_route_targets::resolve_for_vpc_with_profile(
+                    txn,
+                    fnn_config,
+                    datacenter_asn,
+                    &vpc,
+                    &[],
+                    admin_vpc_routing_profile,
+                )
+                .await?;
                 match vpc.status.vni {
                     Some(vpc_vni) => {
                         let vpc_vni = u32::try_from(vpc_vni).map_err(|_| {
@@ -676,6 +691,7 @@ pub(crate) async fn admin_network(
             })
             .transpose()?,
         interface_routing_profile: None,
+        vpc_route_targets,
         addresses: vec![],
     };
     // Do not let an IPv6 VPC loopback create a canonical V6 entry by itself. The agent interprets
@@ -694,6 +710,7 @@ pub(crate) async fn resolve_vpc_network_config(
     vpc_id: VpcId,
     vpc_peering_policy_on_existing: Option<VpcPeeringPolicy>,
     fnn_config: Option<&FnnConfig>,
+    datacenter_asn: u32,
 ) -> Result<ResolvedVpcNetworkConfig, tonic::Status> {
     // Load the selected VPC and its complete active prefix set before resolving dependent policy.
     let vpc = db::vpc::find_by(&mut *txn, ObjectColumnFilter::One(vpc::IdColumn, &vpc_id))
@@ -717,6 +734,7 @@ pub(crate) async fn resolve_vpc_network_config(
     // Flat's `peers_with` listing). Deprecated `Mixed` now has the same
     // behavior as `Exclusive`; `None` disables all peer imports.
     let mut vpc_peer_vnis = vec![];
+    let mut route_target_peer_ids = vec![];
     let mut vpc_peer_prefixes = vec![];
     if let Some(policy) = vpc_peering_policy_on_existing {
         let vpc_peer_ids: Vec<VpcId> = match policy {
@@ -756,11 +774,11 @@ pub(crate) async fn resolve_vpc_network_config(
                 .copied()
                 .filter(|vpc_type| vpc_type.vni_advertised_to_peers())
                 .collect();
-            vpc_peer_vnis = db::vpc_peering::get_active_vpc_peer_vnis(txn, vpc_id, vni_peer_types)
-                .await?
-                .into_iter()
-                .map(|(_, vni)| vni as u32)
-                .collect();
+            let peers =
+                db::vpc_peering::get_active_vpc_peer_vnis(&mut *txn, vpc_id, vni_peer_types)
+                    .await?;
+            route_target_peer_ids = peers.iter().map(|(id, _)| *id).collect();
+            vpc_peer_vnis = peers.into_iter().map(|(_, vni)| vni as u32).collect();
         }
     }
     // Keep API responses deterministic so downstream config rendering does
@@ -795,7 +813,17 @@ pub(crate) async fn resolve_vpc_network_config(
         _ => None,
     };
 
+    let vpc_route_targets = crate::vpc_route_targets::resolve_for_vpc(
+        txn,
+        fnn_config,
+        datacenter_asn,
+        &vpc,
+        &route_target_peer_ids,
+    )
+    .await?;
+
     Ok(ResolvedVpcNetworkConfig {
+        vpc_route_targets,
         vpc,
         active_vpc_prefixes,
         vpc_vni,
@@ -886,6 +914,7 @@ pub(crate) async fn tenant_network(
     vpc_peering_policy_on_existing: Option<VpcPeeringPolicy>,
     booturl: &Option<String>,
     fnn_config: Option<&FnnConfig>,
+    datacenter_asn: u32,
     dhcp_options: Option<&DhcpOptions>,
 ) -> Result<rpc::FlatInterfaceConfig, tonic::Status> {
     // Any stretchable segment is treated as L2 segment by FNN.
@@ -925,8 +954,14 @@ pub(crate) async fn tenant_network(
 
     let resolved_vpc = match segment.config.vpc_id {
         Some(vpc_id) => Some(
-            resolve_vpc_network_config(txn, vpc_id, vpc_peering_policy_on_existing, fnn_config)
-                .await?,
+            resolve_vpc_network_config(
+                txn,
+                vpc_id,
+                vpc_peering_policy_on_existing,
+                fnn_config,
+                datacenter_asn,
+            )
+            .await?,
         ),
         None => None,
     };
@@ -1023,6 +1058,9 @@ pub(crate) async fn tenant_network(
             slaac_enabled,
         ),
         vpc_routing_profile,
+        vpc_route_targets: resolved_vpc
+            .as_ref()
+            .and_then(|resolved| resolved.vpc_route_targets.clone()),
         interface_routing_profile,
         addresses: vec![],
     };

@@ -59,7 +59,13 @@ async fn show_dpu_network_config(
     dpu_id: DpuMachineId,
     output_format: OutputFormat,
 ) -> CarbideCliResult<()> {
-    let config = api_client.0.get_managed_host_network_config(dpu_id).await?;
+    let config = api_client
+        .0
+        .get_managed_host_network_config(::rpc::forge::ManagedHostNetworkConfigRequest {
+            dpu_machine_id: Some(dpu_id),
+            supports_vpc_route_targets: true,
+        })
+        .await?;
     match output_format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string(&config)?);

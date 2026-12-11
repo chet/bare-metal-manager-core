@@ -1609,7 +1609,12 @@ pub(crate) async fn update_instance_config(
     // NSG changes cannot override FNN null routes; only added routing visibility
     // requires overlap admission here.
     let needs_overlap_check = mh_snapshot.has_managed_dpus() && network_expands;
-    if needs_overlap_check {
+    // Service placement must also serialize with peering changes: the selected
+    // DPU may need provider route targets even when host interfaces are unchanged.
+    let needs_routing_lock = needs_overlap_check
+        || (mh_snapshot.has_managed_dpus()
+            && requested_extension_services.has_service_vpc_selections());
+    if needs_routing_lock {
         db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
         // No resource locks precede this wait. Reload the retained networks,
         // but keep the request's original version rather than rebasing it.
@@ -1632,7 +1637,7 @@ pub(crate) async fn update_instance_config(
             kind: "instance",
             id: instance_id.to_string(),
         })?;
-    if needs_overlap_check {
+    if needs_routing_lock {
         if initial_instance.config_version != expected_version {
             return Err(CarbideError::ConcurrentModificationError(
                 "instance",
@@ -2112,6 +2117,7 @@ async fn update_instance_network_config(
         vf_inventory_source,
     )?;
     validate_instance_interface_routing_profiles(txn, network, runtime_config.fnn.as_ref()).await?;
+    crate::instance::validate_vpc_route_target_capabilities(api, txn, network, mh_snapshot).await?;
 
     validate_service_vpc_tenant_overlap(api, txn, instance, network).await?;
 

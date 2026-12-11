@@ -364,6 +364,7 @@ impl ApiClient {
                 network_config_error: None,
                 instance_id,
                 dpu_agent_version,
+                supports_vpc_route_targets: false,
                 client_certificate_expiry_unix_epoch_secs: None,
                 fabric_interfaces: vec![],
                 last_dhcp_requests: vec![],

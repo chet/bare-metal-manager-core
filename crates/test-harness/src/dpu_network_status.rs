@@ -77,6 +77,7 @@ impl<'a> DpuNetworkStatusBuilder<'a> {
         let network_config = api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(dpu_machine_id),
+                ..Default::default()
             }))
             .await
             .expect("managed host network config should be available")
@@ -182,6 +183,7 @@ impl<'a> DpuNetworkStatusBuilder<'a> {
         crate::rpc::forge::DpuNetworkStatus {
             dpu_machine_id: Some(dpu_machine_id),
             dpu_agent_version: Some(dpu_agent_version),
+            supports_vpc_route_targets: false,
             observed_at: None,
             dpu_health: Some(health),
             network_config_version: Some(network_config.managed_host_config_version.clone()),

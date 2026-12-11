@@ -23,7 +23,9 @@ use std::path::Path;
 use ::rpc::forge as rpc;
 use carbide_network::ip::prefix::IpNet;
 use carbide_network::sanitized_mac;
-use carbide_network::virtualization::{RouteTargetContributions, VpcVirtualizationType};
+use carbide_network::virtualization::{
+    RouteTargetContributions, RouteTargets, VpcVirtualizationType,
+};
 use eyre::WrapErr;
 use gtmpl_derive::Gtmpl;
 use ipnetwork::Ipv6Network;
@@ -406,6 +408,29 @@ pub fn build(conf: NvueConfig) -> eyre::Result<String> {
 
     for (base_i, network) in conf.ct_port_configs.into_iter().enumerate() {
         let l3_vni = network.l3_vni.unwrap_or_default();
+        let resolved_targets = network
+            .vpc_route_targets
+            .as_ref()
+            .map(VpcRouteTargets::to_template)
+            .transpose()?;
+        eyre::ensure!(
+            resolved_targets.is_none()
+                || conf.vpc_virtualization_type == VpcVirtualizationType::Fnn,
+            "resolved VPC route targets require FNN"
+        );
+        if let Some(vpc) = vpc_configs.get(&l3_vni) {
+            // Every port shares one VRF. Picking the first policy could silently
+            // restore generated membership or discard a later provider policy.
+            eyre::ensure!(
+                vpc.HasResolvedRouteTargets == resolved_targets.is_some()
+                    && resolved_targets.as_ref().is_none_or(|targets| {
+                        vpc.EvpnRouteTargetImports == targets.imports
+                            && vpc.EvpnRouteTargetExports == targets.exports
+                            && vpc.ImportRouteTargetsAutomatically == targets.import_automatically
+                    }),
+                "ports describe inconsistent resolved route targets for VNI {l3_vni}"
+            );
+        }
         // Prefer the per-port VPC routing profile, falling back to the deprecated tenant-level profile.
         let vpc_routing_profile = network
             .routing_profile
@@ -655,9 +680,18 @@ pub fn build(conf: NvueConfig) -> eyre::Result<String> {
                     .map(|vni| TmplVni { Vni: *vni })
                     .collect(),
                 RoutingProfile: routing_profile.clone(),
-                EvpnRouteTargetImports: Vec::new(),
-                EvpnRouteTargetExports: Vec::new(),
-                ImportRouteTargetsAutomatically: false,
+                HasResolvedRouteTargets: resolved_targets.is_some(),
+                EvpnRouteTargetImports: resolved_targets
+                    .as_ref()
+                    .map(|targets| targets.imports.clone())
+                    .unwrap_or_default(),
+                EvpnRouteTargetExports: resolved_targets
+                    .as_ref()
+                    .map(|targets| targets.exports.clone())
+                    .unwrap_or_default(),
+                ImportRouteTargetsAutomatically: resolved_targets
+                    .as_ref()
+                    .is_some_and(|targets| targets.import_automatically),
             });
 
         port_configs.push(port);
@@ -710,6 +744,11 @@ pub fn build(conf: NvueConfig) -> eyre::Result<String> {
         // The VPC's VRF uses the first selected routing profile.
         // Compose targets from that shared profile after grouping the ports.
         for vpc in &mut vpcs {
+            if vpc.HasResolvedRouteTargets {
+                // Core already included configured additions and safe peer imports.
+                // Recomposition here would restore targets it deliberately removed.
+                continue;
+            }
             let contributions = RouteTargetContributions {
                 profile_imports: vpc
                     .RoutingProfile
@@ -1352,6 +1391,40 @@ pub struct RouteTargetConfig {
     pub vni: u32,
 }
 
+/// Complete EVPN membership resolved by Core, without agent-side additions.
+#[derive(Clone, Deserialize, Debug, PartialEq)]
+pub struct VpcRouteTargets {
+    /// Ordered explicit imports, including authorized peers. Empty imports none.
+    pub imports: Vec<RouteTargetConfig>,
+    /// Ordered explicit export targets. Empty emits an empty target map.
+    pub exports: Vec<RouteTargetConfig>,
+    /// Enables NVUE's automatic imports in addition to the explicit list.
+    pub import_automatically: bool,
+}
+
+impl VpcRouteTargets {
+    /// Validates direct renderer inputs as well as values converted from RPC.
+    fn to_template(&self) -> eyre::Result<RouteTargets<TmplRouteTargetConfig>> {
+        let convert = |targets: &[RouteTargetConfig]| {
+            targets
+                .iter()
+                .map(|target| {
+                    target.validate()?;
+                    Ok(TmplRouteTargetConfig {
+                        ASN: target.asn,
+                        VNI: target.vni,
+                    })
+                })
+                .collect::<eyre::Result<Vec<_>>>()
+        };
+        Ok(RouteTargets {
+            imports: convert(&self.imports)?,
+            exports: convert(&self.exports)?,
+            import_automatically: self.import_automatically,
+        })
+    }
+}
+
 /// Converts a routing profile while validating conditional exports before NVUE publication.
 impl TryFrom<&RoutingProfile> for TmplRoutingProfile {
     type Error = eyre::Report;
@@ -1714,6 +1787,9 @@ pub struct PortConfig {
     pub vpc_peer_prefixes: Vec<String>,
     /// Peer VNIs imported as EVPN route targets by FNN.
     pub vpc_peer_vnis: Vec<u32>,
+    /// Complete Core-resolved membership; omission keeps legacy composition.
+    #[serde(default)]
+    pub vpc_route_targets: Option<VpcRouteTargets>,
     /// SVI IP for L2 segments -- the DPU's gateway address on the VLAN (IPv4).
     pub svi_ip: Option<String>,
     /// Optional DPU-local VPC VRF loopback as a bare IPv4 or IPv6 address.
@@ -2022,11 +2098,13 @@ struct TmplVpc {
     VpcPeerVnis: Vec<TmplVni>,
 
     RoutingProfile: Option<TmplRoutingProfile>,
+    /// Core supplied complete membership, so legacy composition must not run.
+    HasResolvedRouteTargets: bool,
     /// Imports from the VPC's own target, authorized peers, profile, and site.
     EvpnRouteTargetImports: Vec<TmplRouteTargetConfig>,
     /// Exports carrying the VPC's own target plus site and profile additions.
     EvpnRouteTargetExports: Vec<TmplRouteTargetConfig>,
-    /// Whether to include NVUE's automatic EVPN imports; FNN enables them.
+    /// Whether to include NVUE's automatic EVPN imports.
     ImportRouteTargetsAutomatically: bool,
 }
 
@@ -2601,6 +2679,7 @@ mod tests {
             network_security_group_id: None,
             routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
             ipv6_port_config: None,
         }];
         conf.ct_access_vlans = vec![VlanConfig {
@@ -2656,6 +2735,7 @@ mod tests {
             network_security_group_id: None,
             routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
             ipv6_port_config: None,
         }];
         conf.ct_access_vlans = vec![VlanConfig {
@@ -2699,6 +2779,7 @@ mod tests {
             network_security_group_id: None,
             routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
             ipv6_port_config: None,
         }];
         conf.ct_access_vlans = vec![VlanConfig {
@@ -2745,6 +2826,7 @@ mod tests {
             network_security_group_id: None,
             routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
             ipv6_port_config: None,
         }];
         conf.ct_access_vlans = vec![VlanConfig {
@@ -2809,6 +2891,7 @@ mod tests {
             network_security_group_id: None,
             routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
         }];
         conf.ct_access_vlans = vec![VlanConfig {
             vlan_id: 100,
@@ -3151,6 +3234,143 @@ mod tests {
         );
     }
 
+    /// Core-resolved membership replaces every legacy contribution, including automatic
+    /// imports. Explicit empty directions remain YAML maps rather than null values.
+    #[test]
+    fn fnn_uses_complete_resolved_route_targets() {
+        for (scenario, targets, expected_imports, expected_exports) in [
+            // Core has already included the own, safe-peer, and configured targets.
+            (
+                "resolved replacement",
+                VpcRouteTargets {
+                    imports: vec![
+                        RouteTargetConfig {
+                            asn: 64512,
+                            vni: 900,
+                        },
+                        RouteTargetConfig {
+                            asn: 64512,
+                            vni: 901,
+                        },
+                        RouteTargetConfig {
+                            asn: 65003,
+                            vni: 33,
+                        },
+                    ],
+                    exports: vec![
+                        RouteTargetConfig {
+                            asn: 64512,
+                            vni: 900,
+                        },
+                        RouteTargetConfig {
+                            asn: 65002,
+                            vni: 22,
+                        },
+                    ],
+                    import_automatically: false,
+                },
+                vec!["64512:900", "64512:901", "65003:33"],
+                vec!["64512:900", "65002:22"],
+            ),
+            // Preserve mode still permits the automatic import entry when Core requests it.
+            (
+                "resolved policy retaining automatic imports",
+                VpcRouteTargets {
+                    imports: vec![RouteTargetConfig {
+                        asn: 11414,
+                        vni: 100,
+                    }],
+                    exports: vec![RouteTargetConfig {
+                        asn: 11414,
+                        vni: 100,
+                    }],
+                    import_automatically: true,
+                },
+                vec!["11414:100", "auto"],
+                vec!["11414:100"],
+            ),
+            // An explicitly empty complete list must not fall back to the generated target.
+            (
+                "empty resolved directions",
+                VpcRouteTargets {
+                    imports: vec![],
+                    exports: vec![],
+                    import_automatically: false,
+                },
+                vec![],
+                vec![],
+            ),
+        ] {
+            let mut conf = dual_stack_fnn_config();
+            conf.ct_port_configs[0].vpc_peer_vnis = vec![200];
+            conf.ct_port_configs[0].vpc_route_targets = Some(targets);
+            // These supplied legacy inputs must not be appended to Core's result.
+            conf.common_internal_route_target = Some(RouteTargetConfig {
+                asn: 65002,
+                vni: 22,
+            });
+            conf.additional_route_target_imports = vec![RouteTargetConfig {
+                asn: 65003,
+                vni: 33,
+            }];
+
+            let output = build(conf).expect(scenario);
+            let documents: serde_yaml::Value = serde_yaml::from_str(&output).expect(scenario);
+            let bgp = &documents.as_sequence().expect("NVUE YAML documents")[1]["set"]["vrf"]["vpc_100"]
+                ["router"]["bgp"];
+            assert!(
+                bgp["route-import"]["from-evpn"]["route-target"].is_mapping(),
+                "{scenario}"
+            );
+            assert!(
+                bgp["route-export"]["to-evpn"]["route-target"].is_mapping(),
+                "{scenario}"
+            );
+            assert_eq!(
+                yaml_mapping_keys(&bgp["route-import"]["from-evpn"]["route-target"]),
+                expected_imports.into_iter().map(String::from).collect(),
+                "{scenario}",
+            );
+            assert_eq!(
+                yaml_mapping_keys(&bgp["route-export"]["to-evpn"]["route-target"]),
+                expected_exports.into_iter().map(String::from).collect(),
+                "{scenario}",
+            );
+        }
+    }
+
+    /// Host-only ports must agree on replacement just as shared host/service ports do.
+    #[test]
+    fn fnn_rejects_conflicting_resolved_policy_for_one_vpc() {
+        let mut conf = dual_stack_fnn_config();
+        let mut later_port = dual_stack_fnn_config().ct_port_configs.swap_remove(0);
+        later_port.interface_name = "pf0vf1_if".into();
+        later_port.vlan = 101;
+        later_port.vni = Some(1001);
+        later_port.host_ip = "10.0.2.1".into();
+        later_port.host_route = "10.0.2.0/31".into();
+        later_port.gateway_cidrs = vec!["10.0.2.0/31".into()];
+        later_port.svi_ip = Some("10.0.2.254".into());
+        later_port.host_ipv6 = None;
+        later_port.host_ipv6_route = None;
+        later_port.ipv6_port_config = None;
+        // Only the later port requests authoritative policy. Choosing the first
+        // port would silently install generated membership instead.
+        later_port.vpc_route_targets = Some(VpcRouteTargets {
+            imports: vec![],
+            exports: vec![],
+            import_automatically: false,
+        });
+        conf.ct_port_configs.push(later_port);
+        let error = build(conf).expect_err("one VPC cannot use both legacy and resolved policy");
+        assert!(
+            error
+                .to_string()
+                .contains("inconsistent resolved route targets"),
+            "{error:#}"
+        );
+    }
+
     /// Verifies FNN isolates every VPC with site-prefix blackholes while peering remains
     /// route-target imports, so ACL ordering cannot reopen tenant-to-tenant reachability.
     #[test]
@@ -3190,6 +3410,7 @@ mod tests {
             network_security_group_id: None,
             routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
         });
 
         // Render both VPCs and inspect the routing and ACL surfaces independently.
@@ -3998,6 +4219,7 @@ type: ipv6
             network_security_group_id: None,
             routing_profile: None,
             interface_routing_profile: None,
+            vpc_route_targets: None,
             ipv6_port_config: None,
         }
     }
@@ -4179,6 +4401,7 @@ type: ipv6
                 network_security_group_id: None,
                 routing_profile: Some(minimal_fnn_routing_profile()),
                 interface_routing_profile: None,
+                vpc_route_targets: None,
             },
         ];
 

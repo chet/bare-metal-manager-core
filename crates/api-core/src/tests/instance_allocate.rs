@@ -618,6 +618,7 @@ async fn test_allocate_instance_rejects_interface_anycast_prefix_outside_vpc_pro
     let env = common::api_fixtures::create_test_env_with_overrides(
         pool,
         TestEnvOverrides::default().with_fnn_config(Some(FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],
@@ -1969,6 +1970,7 @@ async fn test_single_dpu_instance_allocation(
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id,
+            ..Default::default()
         }))
         .await
         .unwrap();

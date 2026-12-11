@@ -2262,6 +2262,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
     let svi_ip = IpAddr::from_str("192.168.0.3").unwrap();
 
     let admin_interface = rpc::forge::FlatInterfaceConfig {
+        vpc_route_targets: None,
         function_type: rpc::forge::InterfaceFunctionType::Physical.into(),
         vlan_id: 10,
         vni: 10100,
@@ -2295,6 +2296,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
     let tenant_interface_prefix: IpNetwork = "192.168.1.12/32".parse().unwrap();
 
     let mut tenant_interface = rpc::forge::FlatInterfaceConfig {
+        vpc_route_targets: None,
         function_type: rpc::forge::InterfaceFunctionType::Physical.into(),
         vlan_id: 10,
         vni: 10100,

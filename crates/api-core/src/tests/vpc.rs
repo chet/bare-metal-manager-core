@@ -1620,8 +1620,8 @@ async fn vpc_policy_updates_skip_unneeded_overlap_locks_without_restoring_stale_
     );
 
     // The opposite race matters too: an unchanged-policy request reads the
-    // old row while a policy write is uncommitted. Skipping the overlap lock
-    // must not let it restore that old policy after the writer commits.
+    // old row while a policy write is uncommitted. Even an apparently unchanged
+    // override must serialize before checking the final policy and version.
     let mut policy_txn = env.pool.txn_begin().await?;
     db::tenant_prefix_overlap::lock_checks(&mut policy_txn).await?;
     let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -1651,7 +1651,7 @@ async fn vpc_policy_updates_skip_unneeded_overlap_locks_without_restoring_stale_
         Some(rpc::forge::VpcRoutingProfileOverrides::default()),
     ));
     let release = async {
-        wait_for_blocked_query(&env.pool, blocker_pid, "vpcs").await;
+        wait_for_blocked_query(&env.pool, blocker_pid, "tenant_prefix_overlap:checks").await;
         policy_txn.commit().await
     };
     let (result, released) = tokio::join!(unchanged, release);
@@ -3045,6 +3045,7 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
             ..Default::default()
         }
         .with_fnn_config(Some(crate::cfg::file::FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],
@@ -4167,6 +4168,7 @@ async fn vpc_routing_profile_overrides_can_be_updated(
     let env = create_test_env_with_overrides(
         pool,
         TestEnvOverrides::default().with_fnn_config(Some(crate::cfg::file::FnnConfig {
+            allow_provider_route_target_replacement: false,
             admin_vpc: None,
             common_internal_route_target: None,
             additional_route_target_imports: vec![],
@@ -5854,6 +5856,7 @@ async fn admin_vpc_rejects_unencodable_startup_profile_without_changes(pool: sql
 
     // Configure one nested symbolic target and retain empty defaults for the other FNN fields.
     config.fnn = Some(FnnConfig {
+        allow_provider_route_target_replacement: false,
         admin_vpc: Some(AdminFnnConfig {
             enabled: true, // Activate validation before admin VPC writes.
             l3_only: false,

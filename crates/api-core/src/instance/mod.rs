@@ -30,7 +30,7 @@ use carbide_uuid::extension_service::ExtensionServiceId;
 use carbide_uuid::infiniband::IBPartitionId;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::instance_type::InstanceTypeId;
-use carbide_uuid::machine::{HostMachineId, MachineIdSubtypeTrait};
+use carbide_uuid::machine::{DpuMachineId, HostMachineId, MachineIdSubtypeTrait};
 use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::spx::SpxPartitionId;
 use carbide_uuid::vpc::{VpcId, VpcPrefixId};
@@ -111,6 +111,203 @@ fn build_requested_linknet_prefix(
 use crate::{CarbideError, CarbideResult};
 
 pub(crate) mod service_vpc;
+
+/// Checks the DPUs selected by the resolved interfaces before committing a
+/// network that depends on provider route targets. Other attached DPUs do not
+/// need the capability when they do not serve one of those interfaces.
+pub(crate) async fn validate_vpc_route_target_capabilities(
+    api: &Api,
+    txn: &mut PgConnection,
+    network: &InstanceNetworkConfig,
+    host: &ManagedHostStateSnapshot,
+) -> CarbideResult<()> {
+    validate_network_vpc_route_target_capabilities(api, txn, network, host, None)
+        .await
+        .map(|_| ())
+}
+
+/// Limits routing-change checks to the affected VPCs while placement checks
+/// validate every VPC on the requested network. Returns whether this network
+/// depends on provider targets so policy-free hosts keep their existing version.
+async fn validate_network_vpc_route_target_capabilities(
+    api: &Api,
+    txn: &mut PgConnection,
+    network: &InstanceNetworkConfig,
+    host: &ManagedHostStateSnapshot,
+    affected_vpc_ids: Option<&[VpcId]>,
+) -> CarbideResult<bool> {
+    let segment_ids = network
+        .interfaces
+        .iter()
+        .filter_map(|interface| interface.network_segment_id)
+        .unique()
+        .collect_vec();
+    let segments = db::network_segment::find_by(
+        &mut *txn,
+        ObjectColumnFilter::List(db::network_segment::IdColumn, &segment_ids),
+        model::network_segment::NetworkSegmentSearchConfig::default(),
+    )
+    .await?;
+    let segment_vpcs = segments
+        .into_iter()
+        .filter_map(|segment| segment.config.vpc_id.map(|vpc_id| (segment.id, vpc_id)))
+        .collect::<HashMap<_, _>>();
+    let vpc_ids = segment_vpcs
+        .values()
+        .copied()
+        .chain(
+            network
+                .service_interfaces
+                .iter()
+                .map(|endpoint| endpoint.vpc_id),
+        )
+        .filter(|vpc_id| affected_vpc_ids.is_none_or(|affected| affected.contains(vpc_id)))
+        .unique()
+        .collect_vec();
+    let mut requires_capability = HashSet::new();
+    for vpc in db::vpc::find_by(
+        &mut *txn,
+        ObjectColumnFilter::List(db::vpc::IdColumn, &vpc_ids),
+    )
+    .await?
+    {
+        if crate::vpc_route_targets::requires_capability(api, txn, &vpc).await? {
+            requires_capability.insert(vpc.id);
+        }
+    }
+    if requires_capability.is_empty() {
+        return Ok(false);
+    }
+
+    let (_, device_to_id) = host.host_snapshot.get_dpu_device_and_id_mappings()?;
+    for interface in &network.interfaces {
+        let Some(vpc_id) = interface
+            .network_segment_id
+            .and_then(|segment_id| segment_vpcs.get(&segment_id))
+            .filter(|vpc_id| requires_capability.contains(vpc_id))
+        else {
+            continue;
+        };
+        // Match configuration delivery: only locator-free interfaces use the
+        // primary DPU. A locator never falls back to a different device.
+        let dpu_id = match &interface.device_locator {
+            Some(locator) => device_to_id
+                .get(&locator.device)
+                .and_then(|dpus| dpus.get(locator.device_instance))
+                .copied(),
+            None => host.host_snapshot.primary_attached_dpu_machine_id(),
+        }
+        .ok_or_else(|| {
+            CarbideError::FailedPrecondition(format!(
+                "VPC {vpc_id} requires provider route-target support on a resolved DPU",
+            ))
+        })?;
+        require_vpc_route_target_capability(host, dpu_id, *vpc_id)?;
+    }
+    for endpoint in &network.service_interfaces {
+        if requires_capability.contains(&endpoint.vpc_id) {
+            require_vpc_route_target_capability(host, endpoint.dpu_id, endpoint.vpc_id)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Checks existing placements before a routing change makes them depend on
+/// provider targets. Current and queued networks can both still reach a DPU;
+/// retained service endpoints remain relevant until their normal reclamation.
+/// With `advance_versions`, advances each affected host group once so an old
+/// applied receipt cannot acknowledge the changed routing. The caller holds the
+/// routing advisory lock and commits the routing and group writes together;
+/// retained startup validation passes false and changes no network versions.
+pub(crate) async fn validate_existing_vpc_route_target_capabilities(
+    api: &Api,
+    txn: &mut PgConnection,
+    vpc_ids: &[VpcId],
+    advance_versions: bool,
+) -> CarbideResult<()> {
+    let mut instance_ids = HashSet::new();
+    for vpc_id in vpc_ids {
+        instance_ids.extend(
+            db::instance::find_ids(
+                &mut *txn,
+                model::instance::InstanceSearchFilter {
+                    vpc_id: Some(vpc_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?,
+        );
+    }
+    if instance_ids.is_empty() {
+        return Ok(());
+    }
+    let instance_ids = instance_ids.into_iter().collect_vec();
+    for host in db::managed_host::load_by_instance_ids(
+        &mut *txn,
+        &instance_ids,
+        LoadSnapshotOptions::default(),
+    )
+    .await?
+    {
+        let Some(instance) = &host.instance else {
+            continue;
+        };
+        let networks = std::iter::once(&instance.config.network).chain(
+            instance
+                .update_network_config_request
+                .iter()
+                .flat_map(|update| [&update.old_config, &update.new_config]),
+        );
+        let mut depends_on_provider = false;
+        for network in networks {
+            depends_on_provider |= validate_network_vpc_route_target_capabilities(
+                api,
+                txn,
+                network,
+                &host,
+                Some(vpc_ids),
+            )
+            .await?;
+        }
+        if advance_versions
+            && depends_on_provider
+            && let db::ConditionalWrite::NotApplied(_) = db::machine::try_update_network_config(
+                txn,
+                &host.host_snapshot.id,
+                host.host_snapshot.network_config.version,
+                &host.host_snapshot.network_config.value,
+            )
+            .await?
+        {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "could not update network configuration for host {} at version {}; the host changed or was removed; retry the routing change",
+                host.host_snapshot.id, host.host_snapshot.network_config.version,
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects an absent report as unsupported, including a missing target snapshot.
+fn require_vpc_route_target_capability(
+    host: &ManagedHostStateSnapshot,
+    dpu_id: DpuMachineId,
+    vpc_id: VpcId,
+) -> CarbideResult<()> {
+    if host
+        .dpu_snapshots
+        .iter()
+        .find(|dpu| dpu.id == dpu_id)
+        .and_then(|dpu| dpu.network_status_observation.as_ref())
+        .is_some_and(|status| status.supports_vpc_route_targets)
+    {
+        Ok(())
+    } else {
+        Err(CarbideError::FailedPrecondition(format!(
+            "DPU {dpu_id} has not advertised provider route-target support required by VPC {vpc_id}",
+        )))
+    }
+}
 
 async fn validate_zero_dpu_auto_vpc(
     txn: &mut PgConnection,
@@ -2524,6 +2721,13 @@ pub(crate) async fn batch_allocate_instances(
             api.runtime_config.fnn.as_ref(),
         )
         .await?;
+        validate_vpc_route_target_capabilities(
+            api,
+            &mut txn,
+            &request.config.network,
+            &mh_snapshot,
+        )
+        .await?;
 
         // Zero-DPU hosts (no DPU, or DPU in NIC mode) MUST use `auto`, because
         // their only valid attachments are HostInband segments, and NICo knows
@@ -3296,6 +3500,37 @@ mod tests {
     use model::test_support::machine_snapshot::managed_host_state_snapshot;
 
     use super::*;
+
+    /// Capability admission follows the selected DPU, rather than accepting or
+    /// rejecting the host based on another DPU's report.
+    #[test]
+    fn provider_route_target_capability_is_checked_on_the_target_dpu() {
+        value_scenarios!(run = |target_support: Option<bool>| {
+            let mut host = managed_host_state_snapshot();
+            let target = host.dpu_snapshots[0].id;
+            // Give every other DPU the opposite capability so a host-wide
+            // any/all check cannot pass both cases.
+            for dpu in &mut host.dpu_snapshots {
+                dpu.network_status_observation
+                    .as_mut().unwrap().supports_vpc_route_targets = target_support != Some(true);
+            }
+            match target_support {
+                Some(supported) => host.dpu_snapshots[0].network_status_observation
+                    .as_mut().unwrap().supports_vpc_route_targets = supported,
+                None => host.dpu_snapshots[0].network_status_observation = None,
+            }
+            require_vpc_route_target_capability(&host, target, VpcId::new()).is_ok()
+        };
+            "target capability" {
+                // Unrelated older DPUs must not block a capable target.
+                Some(true) => true,
+                // A capable sibling cannot authorize this target.
+                Some(false) => false,
+                // No status report is not evidence of support.
+                None => false,
+            }
+        );
+    }
 
     /// Builds physical attachment intent without a MAC; the mapper owns binding.
     fn spx_attachment(device: &str, device_instance: u32) -> InstanceSpxAttachment {

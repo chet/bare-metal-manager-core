@@ -354,6 +354,7 @@ mod tests {
         .into_iter()
         .map(
             |(link, mac, identity)| ::rpc::forge::ManagedHostServiceInterfaceConfig {
+                vpc_route_targets: None,
                 service_id: format!("10000000-0000-0000-0000-{identity:012}"),
                 attachment_id: Some(::rpc::common::Uuid {
                     value: format!("20000000-0000-0000-0000-{identity:012}"),
