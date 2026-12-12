@@ -6146,6 +6146,35 @@ mod machine_preparation {
                 .is_none()
         );
     }
+
+    // The consent checks use Instance membership and return before network cleanup.
+    async fn allocated_for_consent(env: &TestEnv, segment: NetworkSegmentId) -> TestManagedHost {
+        let host = create_managed_host(env).await;
+        let instance_id = env
+            .api
+            .allocate_instance(
+                rpc::forge::InstanceAllocationRequest::builder(false)
+                    .machine_id(host.id)
+                    .config(
+                        rpc::forge::InstanceConfig::default_tenant_and_os()
+                            .network(single_interface_network_config(segment)),
+                    )
+                    .tonic_request(),
+            )
+            .await
+            .unwrap()
+            .into_inner()
+            .id
+            .unwrap();
+        let instance = db::instance::find_by_id(&env.pool, instance_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(instance.machine_id, *host.id);
+        assert!(instance.deleted.is_none());
+        host
+    }
+
     /// The interface writer commits between selection and successful admission,
     /// without making any row try-lock fail. Both mutable aliases and DPU-to-host
     /// resolution must reject the old selection and check the new host's consent.
@@ -6155,11 +6184,11 @@ mod machine_preparation {
         let segment = env.create_vpc_and_tenant_segment().await;
         for query_by_mac in [true, false] {
             let old = if query_by_mac {
-                assigned(&env, segment).await.0
+                allocated_for_consent(&env, segment).await
             } else {
                 create_managed_host(&env).await
             };
-            let (new, _) = assigned(&env, segment).await;
+            let new = allocated_for_consent(&env, segment).await;
             let mut read = env.pool.begin().await.unwrap();
             let snapshot = old.snapshot(read.as_mut()).await;
             let link = snapshot
@@ -6227,9 +6256,9 @@ mod machine_preparation {
         let segment = env.create_vpc_and_tenant_segment().await;
         // Seed both cases before moving an address used by fixture discovery.
         let unassigned = create_managed_host(&env).await;
-        let (with_instance, _) = assigned(&env, segment).await;
-        let (first_target, _) = assigned(&env, segment).await;
-        let (second_target, _) = assigned(&env, segment).await;
+        let with_instance = allocated_for_consent(&env, segment).await;
+        let first_target = allocated_for_consent(&env, segment).await;
+        let second_target = allocated_for_consent(&env, segment).await;
         for (old, new) in [(unassigned, first_target), (with_instance, second_target)] {
             let (old_interface, address): (MachineInterfaceId, IpAddr) = sqlx::query_as(
                 "SELECT i.id, a.address FROM machine_interfaces i
