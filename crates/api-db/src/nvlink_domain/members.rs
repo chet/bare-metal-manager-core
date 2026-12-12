@@ -18,7 +18,7 @@ use model::switch::SwitchControllerState;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::db_read::DbReader;
+use crate::db_read::AsDbReader;
 use crate::{DatabaseError, DatabaseResult};
 
 /// An actual discovered tray and its observed, versioned lifecycle state.
@@ -164,7 +164,7 @@ fn insert(
 
 async fn load_inventory<DB>(db: &mut DB, members: &[TrayPosition]) -> DatabaseResult<Inventory>
 where
-    for<'db> &'db mut DB: DbReader<'db>,
+    DB: AsDbReader,
 {
     let mut inventory = Inventory::default();
     let (rack_ids, slots) = positions(members, NvLinkDomainMemberType::Compute);
@@ -182,7 +182,7 @@ where
         )> = sqlx::query_as(query)
             .bind(rack_ids)
             .bind(slots)
-            .fetch_all(&mut *db)
+            .fetch_all(db.as_db_reader())
             .await
             .map_err(|e| DatabaseError::query(query, e))?;
         for (id, rack_id, slot_number, state, version) in rows {
@@ -218,7 +218,7 @@ where
         )> = sqlx::query_as(query)
             .bind(rack_ids)
             .bind(slots)
-            .fetch_all(db)
+            .fetch_all(db.as_db_reader())
             .await
             .map_err(|e| DatabaseError::query(query, e))?;
         for (switch_id, rack_id, slot_number, state, version) in rows {
@@ -245,14 +245,15 @@ pub async fn resolve_domain_members<DB>(
     domain: &NvLinkDomain,
 ) -> DatabaseResult<Vec<ResolvedNvLinkDomainMember>>
 where
-    for<'db> &'db mut DB: DbReader<'db>,
+    DB: AsDbReader,
 {
-    let group = crate::expected_rack_group::find_by_rack_group_id(&mut *db, &domain.rack_group_id)
-        .await?
-        .ok_or_else(|| DatabaseError::NotFoundError {
-            kind: "expected_rack_group",
-            id: domain.rack_group_id.to_string(),
-        })?;
+    let group =
+        crate::expected_rack_group::find_by_rack_group_id(db.as_db_reader(), &domain.rack_group_id)
+            .await?
+            .ok_or_else(|| DatabaseError::NotFoundError {
+                kind: "expected_rack_group",
+                id: domain.rack_group_id.to_string(),
+            })?;
     let mut members = member_racks(domain, &group).map_err(DatabaseError::FailedPrecondition)?;
     let positions = tray_positions(&members);
     let inventory = load_inventory(db, &positions).await?;
@@ -270,9 +271,9 @@ where
 /// failing the pass. Database errors still fail the whole call.
 pub async fn resolve_all_domain_members<DB>(db: &mut DB) -> DatabaseResult<ResolvedNvLinkDomains>
 where
-    for<'db> &'db mut DB: DbReader<'db>,
+    DB: AsDbReader,
 {
-    let domains = super::find_not_deleted(&mut *db).await?;
+    let domains = super::find_not_deleted(db.as_db_reader()).await?;
     let mut group_ids: Vec<RackGroupId> = domains
         .iter()
         .map(|domain| domain.rack_group_id.clone())
@@ -280,7 +281,7 @@ where
     group_ids.sort();
     group_ids.dedup();
     let groups: HashMap<RackGroupId, ExpectedRackGroup> =
-        crate::expected_rack_group::find_by_ids(&mut *db, &group_ids)
+        crate::expected_rack_group::find_by_ids(db.as_db_reader(), &group_ids)
             .await?
             .into_iter()
             .map(|group| (group.rack_group_id.clone(), group))
@@ -388,7 +389,7 @@ pub async fn find_tray<DB>(
     slot_index: u32,
 ) -> DatabaseResult<Option<NvLinkDomainTray>>
 where
-    for<'db> &'db mut DB: DbReader<'db>,
+    DB: AsDbReader,
 {
     let position = TrayPosition {
         rack_id: rack_id.clone(),
