@@ -18,7 +18,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use carbide_uuid::rack::RackId;
-use db::db_read::DbReader;
+use db::db_read::AsDbReader;
 use db::{self, DatabaseResult};
 
 use crate::config::NvLinkConfig;
@@ -110,16 +110,13 @@ impl NmxCEndpointResolution {
 ///   NVOS IP in `rack_id`. Does not fall back to the chassis-serial mapping.
 /// - [`ManagedHostGroupType::Domain`]: not resolvable here. The partition monitor
 ///   selects a Domain's endpoint from its declared switches.
-pub async fn resolve_nmx_c_endpoint_url<DB>(
+pub async fn resolve_nmx_c_endpoint_url<DB: AsDbReader>(
     db: &mut DB,
     group_type: ManagedHostGroupType,
     rack_id: Option<&RackId>,
     chassis_serial: Option<&str>,
     nvlink_config: &NvLinkConfig,
-) -> DatabaseResult<NmxCEndpointResolution>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<NmxCEndpointResolution> {
     match group_type {
         ManagedHostGroupType::Domain => Ok(NmxCEndpointResolution::NotFound),
         ManagedHostGroupType::Chassis => {
@@ -128,7 +125,7 @@ where
             };
             Ok(
                 match db::nvlink_nmxc_endpoints::find_by_chassis_serial(
-                    &mut *db,
+                    db.as_db_reader(),
                     chassis_serial.trim(),
                 )
                 .await?
@@ -144,7 +141,8 @@ where
             };
 
             let switch_ids = db::switch::find_ready_control_plane_configured_switch_ids_in_rack(
-                &mut *db, rack_id,
+                db.as_db_reader(),
+                rack_id,
             )
             .await?;
 
@@ -153,7 +151,7 @@ where
             };
 
             let endpoint_rows =
-                db::switch::find_switch_endpoints_by_ids(&mut *db, &[*switch_id]).await?;
+                db::switch::find_switch_endpoints_by_ids(db.as_db_reader(), &[*switch_id]).await?;
 
             Ok(
                 match endpoint_rows.first().and_then(|row| row.nvos_ip.as_ref()) {
