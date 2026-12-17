@@ -187,6 +187,10 @@ Prepare the boot network and firmware with the following:
 - UEFI firmware configured to HTTP boot over IPv6 and pass the boot URL to iPXE in its EFI device path. Loading an EFI file from local storage without that URL does not provide the PXE API endpoint.
 - IPv6 routing to the boot server and every HTTP or HTTPS payload endpoint used by the returned boot script, including redirect targets. Provide AAAA records for hostname endpoints and advertise reachable IPv6 recursive resolvers through `dhcp.v6DnsServers`. Refer to [Helm Values](#helm-values) and [Unbound IPv6 Transport](../configuration/dns.md#unbound-ipv6-transport).
 
+On a Core revision with [HPE IPv6 HTTP boot support](https://github.com/dsx-ai-factory/infra-controller/issues/10292), NICo selects the host NIC's IPv6 HTTP boot option when its assigned provisioning segment is live and has only IPv6 prefixes. Before the NIC has an assigned segment, at least one segment that could answer DHCP for the predicted NIC must be live and have an IPv6 prefix. An IPv4 prefix on any candidate, including a draining segment, keeps the host on IPv4. Dual-stack networks and unknown networks also keep IPv4. The BMC's management address and the DHCPv6 service setting do not select the firmware boot family.
+
+With native drivers, a site rule that disables either BIOS setup or boot-order configuration on an IPv6-only HPE host results in a configuration error, not an IPv4 fallback. Check the rule if you expect NICo to manage that host's boot settings. Verify the handoff on the deployed firmware using the checks below. Support for [other firmware platforms](https://github.com/dsx-ai-factory/infra-controller/issues/7173) is tracked separately.
+
 For SLAAC boot through a site DHCPv6 relay, configure all of the following:
 
 - Set `M=0` and the other-configuration flag (`O=1`) in router advertisements.
