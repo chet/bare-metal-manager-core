@@ -86,17 +86,18 @@ use model::machine::{
     ConfigureAstraState, CreateBossVolumeContext, CreateBossVolumeState, DecommissioningState,
     DisableOnboardNicsState, DpuDiscoveringState, DpuDiscoveringStates, DpuInitNextStateResolver,
     DpuInitState, DpuMachine, FactoryResetBmcState, FailureCause, FailureDetails, FailureSource,
-    HostMachine, HostPlatformConfigurationState, HostReprovisionState, InitialResetPhase,
-    InstallDpuOsState, InstanceNextStateResolver, InstanceState, LoadSnapshotOptions, LockdownInfo,
-    LockdownState, MAX_BOSS_JOB_RECOVERY_ITERATION, MAX_FIRMWARE_UPGRADE_RETRIES, Machine,
-    MachineLastRebootRequested, MachineLastRebootRequestedMode, MachineNextStateResolver,
-    MachineState, MachineValidationContext, ManagedHostState, ManagedHostStateSnapshot,
-    MeasuringState, NetworkConfigUpdateState, NextStateBFBSupport, PerformPowerOperation,
-    PowerDrainState, PowerState as ExpectedPowerState, ReadyBootConfigPostLockAction,
-    ReadyBootConfigState, ReadyBootLockdownRecovery, ReadyBootLockdownStage, ReprovisionState,
-    ResetState, RetryInfo, SecureEraseBossContext, SecureEraseBossState, SetBootOrderInfo,
-    SetBootOrderState, SetSecureBootState, SpdmMeasuringState, StateMachineArea, UefiSetupInfo,
-    UefiSetupState, UnlockHostState, ValidationState, get_display_ids,
+    HostMachine, HostPlatformConfigurationState, HostReprovisionState, IloBootOrderRecovery,
+    InitialResetPhase, InstallDpuOsState, InstanceNextStateResolver, InstanceState,
+    LoadSnapshotOptions, LockdownInfo, LockdownState, MAX_BOSS_JOB_RECOVERY_ITERATION,
+    MAX_FIRMWARE_UPGRADE_RETRIES, Machine, MachineLastRebootRequested,
+    MachineLastRebootRequestedMode, MachineNextStateResolver, MachineState,
+    MachineValidationContext, ManagedHostState, ManagedHostStateSnapshot, MeasuringState,
+    NetworkConfigUpdateState, NextStateBFBSupport, PerformPowerOperation, PowerDrainState,
+    PowerState as ExpectedPowerState, ReadyBootConfigPostLockAction, ReadyBootConfigState,
+    ReadyBootLockdownRecovery, ReadyBootLockdownStage, ReprovisionState, ResetState, RetryInfo,
+    SecureEraseBossContext, SecureEraseBossState, SetBootOrderInfo, SetBootOrderState,
+    SetSecureBootState, SpdmMeasuringState, StateMachineArea, UefiSetupInfo, UefiSetupState,
+    UnlockHostState, ValidationState, get_display_ids,
 };
 use model::machine_boot_interface::MachineBootInterfaceTarget;
 use model::machine_update_module::AutomaticFirmwareUpdateReference;
@@ -124,7 +125,9 @@ use version_compare::Cmp;
 
 use crate::boot_interface::{BootInterfaceResolution, resolve_boot_interface};
 use crate::config::{FirmwareGlobal, MachineValidationConfig, TimePeriod};
-use crate::context::{MachineStateHandlerContextObjects, MachineStateHandlerServices};
+use crate::context::{
+    MachineStateHandlerContextObjects, MachineStateHandlerServices, MutationRetries,
+};
 use crate::dpf::DpfOperations;
 use crate::handler::firmware_artifact::ResolvedFirmwareArtifactSource;
 use crate::health_report::{
@@ -1229,6 +1232,7 @@ impl MachineStateHandler {
                                         started_at:
                                             mh_snapshot.host_snapshot.state.version.timestamp(),
                                         full_policy_required: true,
+                                        final_inspection_started_at: None,
                                     },
                                 )),
                             },
@@ -1240,6 +1244,7 @@ impl MachineStateHandler {
                                             started_at:
                                                 mh_snapshot.host_snapshot.state.version.timestamp(),
                                             full_policy_required: false,
+                                            final_inspection_started_at: None,
                                         },
                                     )),
                                 }
@@ -6882,6 +6887,15 @@ fn reboot_blocked_status(
     ))
 }
 
+/// The existing fifteen-cycle limit for power recovery without an explicit retry count.
+fn reboot_retry_deadline(
+    target: &Machine<impl MachineIdSubtypeTrait>,
+    reachability: &ReachabilityParams,
+) -> DateTime<Utc> {
+    target.state.version.timestamp()
+        + Duration::minutes(15 * reboot_retry_period(reachability).num_minutes())
+}
+
 async fn trigger_reboot_if_needed_with_policy(
     target: &Machine<impl MachineIdSubtypeTrait>,
     state: &ManagedHostStateSnapshot,
@@ -6986,13 +7000,10 @@ async fn trigger_reboot_if_needed_with_policy(
         };
 
     let time_elapsed_since_state_change = (current_time - entered_state_at).num_minutes();
-    // Let's stop at 15 cycles of reboot.
-    let max_retry_duration = Duration::minutes(wait_period.num_minutes() * 15);
-
     let should_try = if let Some(retry_count) = retry_count {
         retry_count < 15
     } else {
-        entered_state_at + max_retry_duration > current_time
+        reboot_retry_deadline(target, reachability_params) > current_time
     };
 
     // We can try reboot only upto 15 cycles from state change.
@@ -7823,6 +7834,11 @@ async fn handle_ready_boot_config(
         return Ok(maintenance_transition);
     }
 
+    let retrying_final_read = matches!(&boot_config_state,
+        ReadyBootConfigState::LockHost { post_lock_action: None, recovery: Some(progress) }
+            if progress.final_inspection_started_at.is_some());
+    let dpu_network_status_current = mh_snapshot.managed_host_network_config_version_synced();
+    let mut expired_security_recovery = None;
     // Security recovery gets one total budget across LockHost and full-policy
     // stages. Persist the start before effects, including for pre-upgrade rows.
     // Expiry parks in this security state, never in Failed (which assumes that
@@ -7840,6 +7856,7 @@ async fn handle_ready_boot_config(
                 *recovery = Some(ReadyBootLockdownRecovery {
                     started_at: mh_snapshot.host_snapshot.state.version.timestamp(),
                     full_policy_required,
+                    final_inspection_started_at: None,
                 });
                 return Ok(StateHandlerOutcome::transition(ready_boot_configuring(
                     desired,
@@ -7873,11 +7890,18 @@ async fn handle_ready_boot_config(
                     >= Duration::from_std(model::machine::slas::BOOT_CONFIGURING)
                         .expect("BootConfiguring SLA fits chrono::Duration")
             {
-                return Err(StateHandlerError::ManualInterventionRequired(format!(
+                let expired = StateHandlerError::ManualInterventionRequired(format!(
                     "host {} lockdown restoration exceeded its {} second budget in {boot_config_state:?}. Security recovery is unverified. No further policy writes or restarts will be issued. Operator recovery is required before re-arming boot reconciliation",
                     mh_snapshot.host_snapshot.id,
                     model::machine::slas::BOOT_CONFIGURING.as_secs(),
-                )));
+                ));
+                if !retrying_final_read || !dpu_network_status_current {
+                    return Err(expired);
+                }
+                // Lockdown was restored before the final inspection began.
+                // Permit only evidence that it is *still* enabled, never a
+                // restoration write after the security deadline.
+                expired_security_recovery = Some(expired);
             }
         }
     }
@@ -7898,7 +7922,6 @@ async fn handle_ready_boot_config(
         None
     };
     let captured_boot_interface: BootInterfaceTarget = desired.value.clone().into();
-    let dpu_network_status_current = mh_snapshot.managed_host_network_config_version_synced();
 
     if ready_boot_config_requires_timeout_cleanup(
         &boot_config_state,
@@ -8332,7 +8355,7 @@ async fn handle_ready_boot_config(
         }
         ReadyBootConfigState::LockHost {
             post_lock_action,
-            recovery,
+            mut recovery,
         } => {
             let full_policy_required = recovery.as_ref().is_some_and(|r| r.full_policy_required);
             let lockdown_disabled = mh_snapshot.host_snapshot.host_profile.disable_lockdown;
@@ -8404,6 +8427,9 @@ async fn handle_ready_boot_config(
             let bmc = match ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await {
                 Ok(bmc) => bmc,
                 Err(error) => {
+                    if let Some(expired) = expired_security_recovery {
+                        return Err(expired);
+                    }
                     tracing::warn!(
                         machine_id = %mh_snapshot.host_snapshot.id,
                         error = %error,
@@ -8422,8 +8448,14 @@ async fn handle_ready_boot_config(
                     "Skipping lockdown restoration because the host profile disables lockdown",
                 );
             } else {
+                let status = bmc.lockdown_status().await;
+                if let Some(expired) = expired_security_recovery
+                    && !matches!(&status, Ok(Some(status)) if status.aggregate == PlatformLockdownState::Enabled)
+                {
+                    return Err(expired);
+                }
                 let (lockdown_command_required, verify_after_command, require_supported_command) =
-                    match bmc.lockdown_status().await {
+                    match status {
                         Ok(Some(lockdown_status))
                             if lockdown_status.aggregate == PlatformLockdownState::Enabled =>
                         {
@@ -8443,9 +8475,12 @@ async fn handle_ready_boot_config(
                                 PlatformError::Unsupported,
                             ));
                         }
-                        Err(error) if full_policy_required => {
+                        Err(error) if full_policy_required || retrying_final_read => {
                             return Err(platform_error("required full lockdown status", error));
                         }
+                        // The previous poll completed the required lockdown operation.
+                        // An unsupported status read isn't evidence to repeat that write.
+                        Ok(None) if retrying_final_read => (false, false, false),
                         Ok(None) => {
                             // The command may still be supported even when the
                             // vendor has no corresponding status read.
@@ -8627,34 +8662,78 @@ async fn handle_ready_boot_config(
                 )));
             }
 
-            let boot_config_verified =
-                if mh_snapshot.host_snapshot.bmc_vendor().is_supermicro() && !lockdown_disabled {
-                    // For a still-current desired generation, entry into LockHost
-                    // durably records an exact read while Supermicro lockdown was
-                    // disabled. Locked boot-order reads can be stale, so that
-                    // checkpoint is stronger evidence than another Redfish read.
-                    tracing::info!(
-                        machine_id = %mh_snapshot.host_snapshot.id,
-                        desired_version = %desired.version,
-                        "Using the pre-lock Supermicro boot verification",
-                    );
-                    true
-                } else {
-                    // This state is restartable, so re-observe after lockdown is
-                    // restored rather than trusting an earlier pre-crash read.
-                    let inspection = inspect_host_boot_config(
-                        ctx.services,
-                        &bmc,
-                        mh_snapshot,
-                        &captured_boot_interface,
-                    )
-                    .await?;
-                    matches!(
+            let final_inspection = if mh_snapshot.host_snapshot.bmc_vendor().is_supermicro()
+                && !lockdown_disabled
+            {
+                // For a still-current desired generation, entry into LockHost
+                // durably records an exact read while Supermicro lockdown was
+                // disabled. Locked boot-order reads can be stale, so that
+                // checkpoint is stronger evidence than another Redfish read.
+                tracing::info!(
+                    machine_id = %mh_snapshot.host_snapshot.id,
+                    desired_version = %desired.version,
+                    "Using the pre-lock Supermicro boot verification",
+                );
+                Ok(true)
+            } else {
+                // This state is restartable, so re-observe after lockdown is
+                // restored rather than trusting an earlier pre-crash read.
+                let family = bios_config::boot_family(
+                    ctx.services,
+                    &bmc,
+                    mh_snapshot,
+                    Some(&captured_boot_interface),
+                )
+                .await?;
+                let began_at = Utc::now();
+                let inspection = host_boot_config::inspect_host_boot_config_for_family(
+                    ctx.services,
+                    &bmc,
+                    mh_snapshot,
+                    &captured_boot_interface,
+                    family,
+                )
+                .await;
+                match inspection {
+                    Ok(inspection) => Ok(matches!(
                         decide_host_boot_config(inspection),
                         HostBootConfigDecision::Complete
-                    )
-                };
-            if !boot_config_verified {
+                    )),
+                    Err(error) if family == IpAddressFamily::Ipv6 => {
+                        let progress = recovery.get_or_insert(ReadyBootLockdownRecovery {
+                            started_at: began_at,
+                            full_policy_required: false,
+                            final_inspection_started_at: None,
+                        });
+                        let Some(started_at) = progress.final_inspection_started_at else {
+                            progress.final_inspection_started_at = Some(began_at);
+                            return Ok(StateHandlerOutcome::transition(ready_boot_configuring(
+                                desired,
+                                post_lock_verification_retry_count,
+                                ReadyBootConfigState::LockHost {
+                                    post_lock_action: None,
+                                    recovery,
+                                },
+                            )));
+                        };
+                        let read_window = ctx
+                            .services
+                            .site_config
+                            .machine_state_controller
+                            .polling_bios_setup_stuck_threshold;
+                        if Utc::now().signed_duration_since(started_at) < read_window {
+                            return Err(error);
+                        }
+                        Err(format!(
+                            "Could not verify IPv6 HTTP boot on host {} within {} seconds after lockdown restoration; manual intervention required",
+                            mh_snapshot.host_snapshot.id,
+                            read_window.num_seconds()
+                        ))
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            if final_inspection != Ok(true) {
                 let mut txn = ctx
                     .services
                     .db_pool
@@ -8669,6 +8748,13 @@ async fn handle_ready_boot_config(
                 let next_state =
                     ready_boot_config_superseded_state(desired.version, current_desired)
                         .unwrap_or_else(|| {
+                            if let Err(failure) = final_inspection {
+                                return ready_boot_configuring(
+                                    desired,
+                                    post_lock_verification_retry_count,
+                                    ReadyBootConfigState::Failed { failure },
+                                );
+                            }
                             if post_lock_verification_retry_count
                                 < MAX_POST_LOCK_VERIFICATION_RETRIES
                             {
@@ -15711,6 +15797,180 @@ fn boot_order_job(info: &SetBootOrderInfo) -> Option<VendorJobId> {
         .and_then(|job_id| VendorJobId::new(job_id).ok())
 }
 
+const BOOT_ORDER_OBSERVATION_WINDOW: Duration = Duration::minutes(30);
+
+/// Only iLO updates its persistent order synchronously here. An IPv4 host
+/// with a site-selected alternate order driver keeps that driver's job flow.
+fn synchronous_ilo_order(bmc: &BackendBmc) -> bool {
+    match bmc {
+        BackendBmc::Libredfish(client) => client.supports_ipv6_http_boot_order(),
+        BackendBmc::Drivers(connected) => {
+            bios_config::uses_ilo_boot_order(bmc)
+                && connected
+                    .boot_order()
+                    .is_ok_and(|driver| driver.supports_ipv6_http_boot())
+        }
+    }
+}
+
+/// Start the discovery deadline at the first failed read, not while waiting
+/// for the NIC. An unreadable result after an attempted write is still a
+/// read-back failure; it must not reset the deadline or arm another write.
+fn wait_for_ilo_boot_order(
+    mut info: SetBootOrderInfo,
+    error: PlatformError,
+) -> Result<SetBootOrderOutcome, StateHandlerError> {
+    let now = Utc::now();
+    let start = match info.ilo_recovery {
+        None => {
+            info.ilo_recovery = Some(IloBootOrderRecovery::Discover {
+                started_at: now,
+                write_attempts: 0,
+            });
+            return Ok(SetBootOrderOutcome::Continue(info));
+        }
+        Some(IloBootOrderRecovery::Discover { started_at, .. }) => started_at,
+        Some(IloBootOrderRecovery::ReadBack { attempted_at, .. }) => attempted_at,
+    };
+    let reason = format!(
+        "Waiting to observe iLO HTTP boot order: {}",
+        error.map_messages(&mut |_| "details omitted".into())
+    );
+    if now.signed_duration_since(start) >= BOOT_ORDER_OBSERVATION_WINDOW {
+        Err(StateHandlerError::ManualInterventionRequired(reason))
+    } else {
+        Ok(SetBootOrderOutcome::Wait(reason))
+    }
+}
+
+/// iLO can accept a write and lose the response, reject it during POST, or
+/// find the option first by the time the setter runs. None authorizes a
+/// host reset. Observe the order through the same selected connection before
+/// another conditional write, including on the last allowed attempt.
+async fn set_ilo_boot_order(
+    services: &MachineStateHandlerServices,
+    snapshot: &ManagedHostStateSnapshot,
+    target: &BootInterfaceTarget,
+    mut info: SetBootOrderInfo,
+) -> Result<SetBootOrderOutcome, StateHandlerError> {
+    let host = &snapshot.host_snapshot;
+    let access = services.bmc_access_info_for_machine(host).await?;
+    let bmc = services
+        .connect_bmc_at(host.id.into(), &access, MutationRetries::None)
+        .await?;
+    let family = bios_config::boot_family(services, &bmc, snapshot, Some(target)).await?;
+    if !synchronous_ilo_order(&bmc) {
+        return Err(StateHandlerError::ManualInterventionRequired(
+            "The iLO boot-order driver changed during boot configuration; recheck its selection"
+                .into(),
+        ));
+    }
+    let bios_in_effect = async || {
+        platform_config::in_effect(&bmc, &services.site_config, Some(target), family)
+            .await
+            .map_err(|error| match error {
+                PlatformError::Unsupported => StateHandlerError::ManualInterventionRequired(
+                    "iLO cannot verify the selected HTTP boot BIOS policy".into(),
+                ),
+                // A failed prerequisite is not a failed order observation.
+                error => platform_error(
+                    "is_bios_setup",
+                    error.map_messages(&mut |_| "details omitted".into()),
+                ),
+            })
+    };
+    // Initial BIOS repair can create the option we need to discover. After a
+    // write, however, first read its result: a failed read or a still-pending
+    // order must not send the host into unrelated BIOS writes or reboots.
+    let read_back = matches!(
+        info.ilo_recovery,
+        Some(IloBootOrderRecovery::ReadBack { .. })
+    );
+    if !read_back && !bios_in_effect().await? {
+        return Ok(SetBootOrderOutcome::ConfigureBios);
+    }
+    let order_matches = match platform_config::boot_order_in_effect(&bmc, target, family).await {
+        Ok(matches) => matches,
+        Err(error) => return wait_for_ilo_boot_order(info, error),
+    };
+    let write_attempts = match info.ilo_recovery {
+        None => 0,
+        Some(IloBootOrderRecovery::Discover { write_attempts, .. }) => write_attempts,
+        Some(IloBootOrderRecovery::ReadBack {
+            attempted_at,
+            write_attempts,
+        }) => {
+            if !order_matches
+                && Utc::now().signed_duration_since(attempted_at) < BOOT_ORDER_OBSERVATION_WINDOW
+            {
+                return Ok(SetBootOrderOutcome::Wait(
+                    "Waiting for the observed iLO boot-order write to take effect".into(),
+                ));
+            }
+            write_attempts
+        }
+    };
+    // The initial attempt is not a retry. A good read above wins even when
+    // the last possible attempt has already been spent.
+    if !order_matches
+        && write_attempts
+            > u64::from(
+                services
+                    .site_config
+                    .machine_state_controller
+                    .max_bios_config_retries,
+            )
+    {
+        return Err(StateHandlerError::ManualInterventionRequired(format!(
+            "iLO boot order is still incorrect after {write_attempts} write attempts",
+        )));
+    }
+    if read_back && !bios_in_effect().await? {
+        return Ok(SetBootOrderOutcome::ConfigureBios);
+    }
+    if order_matches {
+        return Ok(SetBootOrderOutcome::Done);
+    }
+    let dpu_count = host.associated_dpu_machine_ids().len();
+    match platform_config::configure_boot_order(&bmc, target, dpu_count, family).await {
+        Err(error @ (PlatformError::MissingBootOption { .. } | PlatformError::NotSent { .. })) => {
+            // Discovery can also lose the option or revision inside the
+            // setter. There was no write to charge or wait for.
+            if matches!(
+                info.ilo_recovery,
+                Some(IloBootOrderRecovery::ReadBack { .. })
+            ) {
+                info.ilo_recovery = Some(IloBootOrderRecovery::Discover {
+                    started_at: Utc::now(),
+                    write_attempts,
+                });
+                return Ok(SetBootOrderOutcome::Continue(info));
+            }
+            return wait_for_ilo_boot_order(info, error);
+        }
+        Ok(outcome) => {
+            if let Some(job) = platform_config::vendor_job_id(&outcome) {
+                info.set_boot_order_jid = Some(job.to_string());
+                info.set_boot_order_state = SetBootOrderState::WaitForSetBootOrderJobScheduled;
+                info.ilo_recovery = None;
+                return Ok(SetBootOrderOutcome::Continue(info));
+            }
+        }
+        Err(error) => tracing::warn!(
+            machine_id = %host.id,
+            error = %error.map_messages(&mut |_| "details omitted".into()),
+            "iLO did not confirm the boot-order write; reading it back before retrying"
+        ),
+    }
+    info.set_boot_order_jid = None;
+    info.set_boot_order_state = SetBootOrderState::CheckBootOrder;
+    info.ilo_recovery = Some(IloBootOrderRecovery::ReadBack {
+        attempted_at: Utc::now(),
+        write_attempts: write_attempts + 1,
+    });
+    Ok(SetBootOrderOutcome::Continue(info))
+}
+
 async fn set_host_boot_order(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     reachability_params: &ReachabilityParams,
@@ -15738,6 +15998,18 @@ async fn set_host_boot_order(
                 RequiredBootInterface::Wait(outcome) => return Ok(outcome),
             };
 
+            if synchronous_ilo_order(bmc) || set_boot_order_info.ilo_recovery.is_some() {
+                return set_ilo_boot_order(
+                    ctx.services,
+                    mh_snapshot,
+                    &boot_interface,
+                    set_boot_order_info,
+                )
+                .await;
+            }
+            let family =
+                bios_config::boot_family(ctx.services, bmc, mh_snapshot, Some(&boot_interface))
+                    .await?;
             // Don't re-apply a boot config that's already in place. On Dell two
             // BIOS config writes cannot share one pending job: the platform
             // settings can commit a job that collides with the boot order write
@@ -15745,7 +16017,8 @@ async fn set_host_boot_order(
             // lifecycle's inspection, return to the shared BIOS/job stages
             // before attempting the order write.
             let is_bios_setup =
-                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface)).await?;
+                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface), family)
+                    .await?;
 
             if !is_bios_setup {
                 // The HTTP-boot device drifted after the owning lifecycle's
@@ -15773,7 +16046,7 @@ async fn set_host_boot_order(
             // to collide with. If the boot order is already set too, there's
             // nothing to re-apply: go straight to verification.
             let is_boot_order_setup =
-                platform_config::boot_order_in_effect(bmc, &boot_interface, IpAddressFamily::Ipv4)
+                platform_config::boot_order_in_effect(bmc, &boot_interface, family)
                     .await
                     .map_err(|e| platform_error("is_boot_order_setup", e))?;
 
@@ -15786,6 +16059,7 @@ async fn set_host_boot_order(
                     set_boot_order_jid: None,
                     set_boot_order_state: SetBootOrderState::CheckBootOrder,
                     retry_count: set_boot_order_info.retry_count,
+                    ilo_recovery: None,
                 }));
             }
 
@@ -15794,7 +16068,7 @@ async fn set_host_boot_order(
                 bmc,
                 &boot_interface,
                 expected_dpu_count,
-                IpAddressFamily::Ipv4,
+                family,
             )
             .await
             {
@@ -15857,6 +16131,7 @@ async fn set_host_boot_order(
                 set_boot_order_jid: jid,
                 set_boot_order_state: SetBootOrderState::WaitForSetBootOrderJobScheduled,
                 retry_count: set_boot_order_info.retry_count,
+                ilo_recovery: None,
             }))
         }
         SetBootOrderState::WaitForHttpBootDeviceApplied => {
@@ -15876,8 +16151,12 @@ async fn set_host_boot_order(
                 RequiredBootInterface::Wait(outcome) => return Ok(outcome),
             };
 
+            let family =
+                bios_config::boot_family(ctx.services, bmc, mh_snapshot, Some(&boot_interface))
+                    .await?;
             let is_bios_setup =
-                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface)).await?;
+                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface), family)
+                    .await?;
 
             if is_bios_setup {
                 tracing::info!(
@@ -15888,6 +16167,7 @@ async fn set_host_boot_order(
                     set_boot_order_jid: None,
                     set_boot_order_state: SetBootOrderState::SetBootOrder,
                     retry_count: set_boot_order_info.retry_count,
+                    ilo_recovery: None,
                 }));
             }
 
@@ -15945,6 +16225,7 @@ async fn set_host_boot_order(
                                 power_state: ExpectedPowerState::Off,
                             },
                             retry_count: set_boot_order_info.retry_count,
+                            ilo_recovery: None,
                         }));
                     }
                     OperationStatus::Completed => {
@@ -15958,6 +16239,7 @@ async fn set_host_boot_order(
                             set_boot_order_jid: set_boot_order_info.set_boot_order_jid.clone(),
                             set_boot_order_state: SetBootOrderState::CheckBootOrder,
                             retry_count: set_boot_order_info.retry_count,
+                            ilo_recovery: None,
                         }));
                     }
                     OperationStatus::Running { .. } => {
@@ -15973,6 +16255,7 @@ async fn set_host_boot_order(
                 set_boot_order_jid: set_boot_order_info.set_boot_order_jid.clone(),
                 set_boot_order_state: SetBootOrderState::RebootHost,
                 retry_count: set_boot_order_info.retry_count,
+                ilo_recovery: None,
             }))
         }
         SetBootOrderState::RebootHost => {
@@ -15984,6 +16267,7 @@ async fn set_host_boot_order(
                 set_boot_order_jid: set_boot_order_info.set_boot_order_jid.clone(),
                 set_boot_order_state: SetBootOrderState::WaitForSetBootOrderJobCompletion,
                 retry_count: set_boot_order_info.retry_count,
+                ilo_recovery: None,
             }))
         }
         SetBootOrderState::WaitForSetBootOrderJobCompletion => {
@@ -16021,6 +16305,7 @@ async fn set_host_boot_order(
                                 power_state: ExpectedPowerState::Off,
                             },
                             retry_count: set_boot_order_info.retry_count,
+                            ilo_recovery: None,
                         }));
                     }
                 };
@@ -16044,6 +16329,7 @@ async fn set_host_boot_order(
                                 power_state: ExpectedPowerState::Off,
                             },
                             retry_count: set_boot_order_info.retry_count,
+                            ilo_recovery: None,
                         }));
                     }
                     OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
@@ -16059,6 +16345,7 @@ async fn set_host_boot_order(
                 set_boot_order_jid: set_boot_order_info.set_boot_order_jid.clone(),
                 set_boot_order_state: SetBootOrderState::CheckBootOrder,
                 retry_count: set_boot_order_info.retry_count,
+                ilo_recovery: None,
             }))
         }
         SetBootOrderState::HandleJobFailure {
@@ -16106,6 +16393,7 @@ async fn set_host_boot_order(
                             power_state: ExpectedPowerState::On,
                         },
                         retry_count: set_boot_order_info.retry_count,
+                        ilo_recovery: None,
                     }))
                 }
                 ExpectedPowerState::On => {
@@ -16151,6 +16439,7 @@ async fn set_host_boot_order(
                         set_boot_order_jid: None,
                         set_boot_order_state: SetBootOrderState::CheckBootOrder,
                         retry_count: set_boot_order_info.retry_count,
+                        ilo_recovery: None,
                     }))
                 }
                 _ => Err(StateHandlerError::GenericError(eyre::eyre!(
@@ -16179,12 +16468,25 @@ async fn set_host_boot_order(
                 RequiredBootInterface::Wait(outcome) => return Ok(outcome),
             };
 
+            if set_boot_order_info.ilo_recovery.is_some() {
+                return set_ilo_boot_order(
+                    ctx.services,
+                    mh_snapshot,
+                    &boot_interface,
+                    set_boot_order_info,
+                )
+                .await;
+            }
+            let family =
+                bios_config::boot_family(ctx.services, bmc, mh_snapshot, Some(&boot_interface))
+                    .await?;
             // The boot-order job/recovery reboot can itself revert the HTTP
             // device or another managed BIOS attribute. Verify BIOS first for
             // every platform and return to the shared job-aware repair before
             // declaring the overall boot configuration complete.
             let is_bios_setup =
-                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface)).await?;
+                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface), family)
+                    .await?;
 
             if !is_bios_setup {
                 tracing::warn!(
@@ -16208,7 +16510,7 @@ async fn set_host_boot_order(
             }
 
             let boot_order_configured =
-                platform_config::boot_order_in_effect(bmc, &boot_interface, IpAddressFamily::Ipv4)
+                platform_config::boot_order_in_effect(bmc, &boot_interface, family)
                     .await
                     .map_err(|e| platform_error("is_boot_order_setup", e))?;
 
@@ -16254,6 +16556,7 @@ async fn set_host_boot_order(
                     set_boot_order_jid: None,
                     set_boot_order_state: SetBootOrderState::SetBootOrder,
                     retry_count: retry_count + 1,
+                    ilo_recovery: None,
                 }));
             }
 
@@ -16994,6 +17297,7 @@ mod tests {
                 set_boot_order_jid: None,
                 set_boot_order_state,
                 retry_count: 0,
+                ilo_recovery: None,
             },
         };
 

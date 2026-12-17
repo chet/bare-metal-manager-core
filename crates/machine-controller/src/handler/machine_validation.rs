@@ -14,15 +14,18 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use bmc_platform::{LockdownDesiredState, LockdownScope, LockdownState, ResetType};
+use bmc_platform::{
+    IpAddressFamily, LockdownDesiredState, LockdownScope, LockdownState, PowerState, ResetType,
+};
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_uuid::machine_validation::MachineValidationId;
 use chrono::Utc;
 use db::machine_validation::ValidationNotActive;
 use db::{ConditionalWrite, TransactionVending as _};
 use model::machine::{
-    FailureCause, FailureDetails, FailureSource, MachineState, MachineValidatingState,
-    ManagedHostState, ManagedHostStateSnapshot, StateMachineArea, UnlockHostState, ValidationState,
+    FailureCause, FailureDetails, FailureSource, MachineLastRebootRequestedMode, MachineState,
+    MachineValidatingState, ManagedHostState, ManagedHostStateSnapshot, StateMachineArea,
+    UnlockHostState, ValidationState,
 };
 use model::machine_validation::{MachineValidationState, MachineValidationStatus};
 use state_controller::state_handler::{
@@ -31,10 +34,11 @@ use state_controller::state_handler::{
 
 use super::{HostHandlerParams, is_machine_validation_requested, machine_validation_completed};
 use crate::context::{MachineStateHandlerContextObjects, MachineStateHandlerServices};
+use crate::handler::bios_config::{boot_family, uses_ilo_boot_order};
 use crate::handler::host_boot_config::{
     HostBootConfigCheckOutcome, HostBootConfigDecision, HostBootConfigDpuFreshness,
     HostBootConfigOutcome, HostBootConfigStage, check_host_boot_config, decide_host_boot_config,
-    initial_set_boot_order_info, inspect_host_boot_config, run_host_boot_config_stage,
+    initial_set_boot_order_info, inspect_host_boot_config_for_family, run_host_boot_config_stage,
 };
 use crate::handler::{
     RequiredBootInterface, handler_host_power_control, host_power_control, rebooted,
@@ -264,6 +268,39 @@ pub(crate) async fn handle_machine_validation_state(
                 "machine validation progress",
             );
             if !rebooted(&mh_snapshot.host_snapshot) {
+                let host = &mh_snapshot.host_snapshot;
+                let reachability = &host_handler_params.reachability_params;
+                let power_off = host
+                    .status
+                    .last_reboot_requested
+                    .filter(|request| request.mode == MachineLastRebootRequestedMode::PowerOff);
+                let power_check_bmc = if power_off.is_some() {
+                    Some(ctx.services.connect_bmc(host).await?)
+                } else {
+                    None
+                };
+                let ilo_power_off = power_check_bmc
+                    .as_ref()
+                    .filter(|bmc| uses_ilo_boot_order(bmc));
+                let finishing_ilo_cycle = ilo_power_off.is_some();
+                if let (Some(request), Some(bmc)) = (power_off, ilo_power_off)
+                    && crate::redfish::power_state(bmc)
+                        .await
+                        .map_err(|e| platform_error("get_power_state", e))?
+                        == Some(PowerState::Off)
+                {
+                    // An off host cannot report its boot settings. Finish the
+                    // power cycle we already requested, even at the reboot deadline.
+                    if wait(&request.time, reachability.power_down_wait) {
+                        return Ok(StateHandlerOutcome::wait(
+                            "Waiting for the requested power-off interval".into(),
+                        ));
+                    }
+                    handler_host_power_control(mh_snapshot, ctx, ResetType::On).await?;
+                    return Ok(StateHandlerOutcome::wait(
+                        "Powered on the host after the validation power cycle".into(),
+                    ));
+                }
                 // Ensure the boot config is still what it should be while
                 // waiting. If it reads reverted -- changed externally, a BIOS
                 // quirk, or the boot NIC dropping off the BMC's inventory
@@ -278,9 +315,20 @@ pub(crate) async fn handle_machine_validation_state(
                     "verifying the boot config during validation",
                     |message| message,
                 )? {
-                    let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
-                    match inspect_host_boot_config(ctx.services, &bmc, mh_snapshot, &boot_interface)
-                        .await
+                    let bmc = match power_check_bmc {
+                        Some(bmc) => bmc,
+                        None => ctx.services.connect_bmc(host).await?,
+                    };
+                    let family =
+                        boot_family(ctx.services, &bmc, mh_snapshot, Some(&boot_interface)).await?;
+                    match inspect_host_boot_config_for_family(
+                        ctx.services,
+                        &bmc,
+                        mh_snapshot,
+                        &boot_interface,
+                        family,
+                    )
+                    .await
                     {
                         Ok(inspection)
                             if matches!(
@@ -298,6 +346,19 @@ pub(crate) async fn handle_machine_validation_state(
                             )));
                         }
                         Ok(_) => {}
+                        Err(e @ StateHandlerError::ManualInterventionRequired(_)) => return Err(e),
+                        Err(e) if family == IpAddressFamily::Ipv6 => {
+                            if Utc::now() >= super::reboot_retry_deadline(host, reachability) {
+                                return Err(StateHandlerError::ManualInterventionRequired(
+                                    format!(
+                                        "Could not verify IPv6 boot by the validation reboot deadline: {e}"
+                                    ),
+                                ));
+                            }
+                            // A failed read is not evidence of drift and cannot
+                            // authorize another reset. Retry the inspection first.
+                            return Err(e);
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 machine_id = %mh_snapshot.host_snapshot.id,
@@ -306,6 +367,13 @@ pub(crate) async fn handle_machine_validation_state(
                             );
                         }
                     }
+                }
+                if finishing_ilo_cycle
+                    && Utc::now() >= super::reboot_retry_deadline(host, reachability)
+                {
+                    return Err(StateHandlerError::ManualInterventionRequired(
+                        "The host did not finish its requested power-off by the validation reboot deadline".into(),
+                    ));
                 }
                 let status = trigger_reboot_if_needed(
                     &mh_snapshot.host_snapshot,

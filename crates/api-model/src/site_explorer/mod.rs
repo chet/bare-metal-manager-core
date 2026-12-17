@@ -2302,13 +2302,11 @@ pub struct MachineSetupStatus {
     pub diffs: Vec<MachineSetupDiff>,
     /// The logical boot-interface target NICo asked the backend to assess.
     ///
-    /// Site Explorer's IPv4 adapter records the supplied target even when the firmware order
-    /// is unavailable or the platform checks only the network boot group. The
-    /// target is the probe input, not proof that the NIC was first. For example,
-    /// NvRedfish can match by MAC while the report retains the requested `Pair`.
-    /// IPv6 boot-order verification is unsupported: the report includes a setup
-    /// difference and leaves the target unset. Raw Explorer reports also leave
-    /// it unset, as do probes without a target and reports predating target capture.
+    /// Site Explorer records the target for IPv4 probes and for IPv6 probes
+    /// on HPE. This identifies the probe input, not proof that the NIC was
+    /// first: the order can be unreadable, or the platform may check only a
+    /// network boot group. Other IPv6 probes, probes without a target, raw
+    /// Explorer reports and reports predating target capture leave it unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluated_boot_interface: Option<MachineBootInterfaceTarget>,
 }

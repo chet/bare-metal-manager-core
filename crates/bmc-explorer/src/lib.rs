@@ -147,9 +147,8 @@ pub type ChassisAssemblyFilter<'a> =
 pub struct Config<'a, B: Bmc> {
     /// Expected HTTP boot NIC. Without a MAC, only checks that require it are skipped.
     pub boot_interface_mac: Option<MacAddress>,
-    /// Address family to verify even when the NIC is unknown. An IPv6
-    /// request reports setup as not ready when inventory collection succeeds;
-    /// no platform here verifies IPv6 HTTP boot.
+    /// Address family to verify even when the NIC is unknown. Only HPE
+    /// verifies an IPv6 HTTP option; all other platforms report it as unsupported.
     pub boot_address_family: IpAddressFamily,
     pub error_classifier: ErrorClassifier<'a, B>,
     pub retry_timeout: Duration,
@@ -165,14 +164,25 @@ pub struct Config<'a, B: Bmc> {
 impl<B: Bmc> Config<'_, B> {
     /// Inventory can succeed on an endpoint with no host firmware, such as a
     /// power shelf. It does not satisfy an explicit IPv6 HTTP boot check.
-    fn setup_status(&self, mut diffs: Vec<MachineSetupDiff>) -> MachineSetupStatus {
-        if self.boot_address_family == IpAddressFamily::Ipv6 {
+    fn setup_status(
+        &self,
+        hw_type: Option<hw::HwType>,
+        mut diffs: Vec<MachineSetupDiff>,
+    ) -> MachineSetupStatus {
+        if self.boot_address_family == IpAddressFamily::Ipv6
+            && (hw_type != Some(hw::HwType::Hpe) || self.boot_interface_mac.is_none())
+        {
             diffs.push(MachineSetupDiff {
                 key: "boot_first".into(),
                 expected: self
                     .boot_interface_mac
                     .map_or_else(|| "IPv6 HTTP".into(), |mac| format!("IPv6 HTTP on {mac}")),
-                actual: "IPv6 HTTP boot verification is not supported".into(),
+                actual: if hw_type == Some(hw::HwType::Hpe) {
+                    "Boot NIC is unknown"
+                } else {
+                    "IPv6 HTTP boot verification is not supported"
+                }
+                .into(),
             });
         }
         MachineSetupStatus {
@@ -582,7 +592,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         model: None,
         power_shelf_id: None,
         switch_id: None,
-        machine_setup_status: Some(config.setup_status(setup_diffs)),
+        machine_setup_status: Some(config.setup_status(hw_type, setup_diffs)),
         secure_boot_status,
         lockdown_status,
         ..Default::default()
@@ -659,7 +669,7 @@ async fn build_powershelf_report<B: Bmc>(
         model: None,
         power_shelf_id: None,
         switch_id: None,
-        machine_setup_status: Some(config.setup_status(Vec::new())),
+        machine_setup_status: Some(config.setup_status(None, Vec::new())),
         secure_boot_status: None,
         lockdown_status: None,
         ..Default::default()
@@ -1252,28 +1262,58 @@ fn machine_setup_diffs<B: Bmc>(
         }
 
         hw::HwType::Hpe => {
+            let family = config.boot_address_family;
             diffs.extend(
                 hw::hpe::EXPECTED_BIOS_ATTRS
                     .iter()
+                    // The IPv6 policy also rejects a missing required key. Other
+                    // attributes, such as CPU-specific settings, may be absent.
+                    .filter(|attr| {
+                        family == IpAddressFamily::Ipv4
+                            || !bmc_platform::HPE_IPV6_BOOT_POLICY
+                                .iter()
+                                .any(|(key, _)| *key == attr.key)
+                    })
                     .filter_map(verify_bios_attr),
             );
-            if let Some(mac) = boot_interface_mac {
+            if family == IpAddressFamily::Ipv6 {
+                for (key, expected) in bmc_platform::HPE_IPV6_BOOT_POLICY {
+                    let attribute = explored_system
+                        .bios
+                        .as_ref()
+                        .and_then(|bios| bios.attribute(key));
+                    let actual = attribute.as_ref().and_then(|attr| attr.str_value());
+                    if actual != Some(expected) {
+                        diffs.push(MachineSetupDiff {
+                            key: key.into(),
+                            expected: expected.into(),
+                            actual: actual.unwrap_or("Not provided").into(),
+                        });
+                    }
+                }
+            }
+            if let Some(mac) = config.boot_interface_mac {
                 // References identify firmware entries; neither collection
                 // position nor a resource Id can stand in for BootOrder.
                 let order = explored_system.persistent_order().unwrap_or_default();
                 let expected = order.iter().find(|entry| {
                     explored_system.boot_options.iter().flatten().any(|option| {
                         option.raw().boot_option_reference.as_deref() == Some(*entry.inner())
-                            && bmc_platform::hpe_http_boot_option_matches(option, mac)
+                            && bmc_platform::hpe_http_boot_option_matches_for_family(
+                                option, mac, family,
+                            )
                     })
                 });
                 let first = order.first();
                 if expected.is_none() || expected != first {
                     diffs.push(MachineSetupDiff {
                         key: "boot_first".into(),
-                        expected: expected
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| format!("IPv4 HTTP on {mac}")),
+                        expected: expected.map(ToString::to_string).unwrap_or_else(
+                            || match family {
+                                IpAddressFamily::Ipv4 => format!("IPv4 HTTP on {mac}"),
+                                IpAddressFamily::Ipv6 => format!("IPv6 HTTP on {mac}"),
+                            },
+                        ),
                         actual: first.map(ToString::to_string).unwrap_or_else(|| {
                             match explored_system.hpe_order.as_ref() {
                                 Some(Err(_)) => "Unable to read the persistent boot order".into(),

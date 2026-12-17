@@ -20,6 +20,7 @@ use crate::common;
 async fn hpe_reports_the_actual_persistent_http_order() {
     const SYSTEM: &str = "/redfish/v1/Systems/1";
     const HTTP: &str = "MAC(B83FD2D7F74A)/IPv4(0.0.0.0)/Uri(http://boot.test/ipxe.efi)";
+    const IPV6_HTTP: &str = "MAC(B83FD2D7F74A)/IPv6(::)/Uri(http://boot.test/ipxe.efi)";
     const PXE: &str = "MAC(B83FD2D7F74A)/IPv4(0.0.0.0)";
     let h = test_support::hpe_proliant_dl380a_gen11_bmc().await;
     let patch = |path: String, value| {
@@ -34,7 +35,8 @@ async fn hpe_reports_the_actual_persistent_http_order() {
     patch(
         format!("{SYSTEM}/Bios"),
         json!({"Attributes": {
-            "IntelProcVtd":"Enabled", "Dhcpv4":"Enabled", "HttpSupport":"Auto"
+            "IntelProcVtd":"Enabled", "Dhcpv4":"Enabled", "HttpSupport":"Auto",
+            "PrebootNetworkEnvPolicy":"Auto", "Ipv6ConfigPolicy":"Automatic"
         }}),
     );
     patch(
@@ -143,8 +145,18 @@ async fn hpe_reports_the_actual_persistent_http_order() {
             order: Some(vec!["Boot0000", "Boot0001"]),
             first_option: json!({"Id":"0000", "BootOptionReference":"Boot0000"}),
             expected_order: Some(&["0000", "0001"]),
-            expected_diff: Some(("IPv6 HTTP", "IPv6 HTTP boot verification is not supported")),
+            expected_diff: Some(("IPv6 HTTP", "Boot NIC is unknown")),
             probe: (IpAddressFamily::Ipv6, None),
+        },
+        // The two entries describe the same port, but only the first is IPv6.
+        Case {
+            name: "IPv6 HTTP first",
+            order: Some(vec!["Boot0000", "Boot0001"]),
+            first_option: json!({"Id":"0000","BootOptionReference":"Boot0000",
+                "BootOptionEnabled":true, "UefiDevicePath":IPV6_HTTP}),
+            expected_order: Some(&["0000", "0001"]),
+            expected_diff: None,
+            probe: (IpAddressFamily::Ipv6, Some(target_mac)),
         },
         // A ready first option does not make an unresolved inventory tail complete.
         Case {
@@ -287,16 +299,17 @@ async fn hpe_reports_the_actual_persistent_http_order() {
     }
 }
 
-/// NICo expects DHCPv4 enabled in both HPE boot profiles. An unsupported boot-order
-/// check must not hide that drift, lockdown, or virtualization settings.
+/// The IPv6 profile still requires DHCPv4. Neither an absent profile setting
+/// nor a wrong boot entry hides independent lockdown and virtualization drift.
 #[tokio::test]
-async fn unsupported_boot_family_preserves_independent_setup_diffs() {
+async fn hpe_ipv6_reports_missing_policy_and_independent_setup_diffs() {
     let h = test_support::hpe_proliant_dl380a_gen11_bmc().await;
     h.state.injection.upsert(Rule {
         id: "bios-drift".into(),
         selector: Selector::OdataId("/redfish/v1/Systems/1/Bios".into()),
         action: Action::JsonMerge(json!({"Attributes": {
-            "UsbBoot":"Enabled", "IntelProcVtd":"Disabled", "Dhcpv4":"Disabled"
+            "UsbBoot":"Enabled", "IntelProcVtd":"Disabled", "Dhcpv4":"Disabled",
+            "Ipv6ConfigPolicy":null
         }})),
         remaining: None,
     });
@@ -310,7 +323,7 @@ async fn unsupported_boot_family_preserves_independent_setup_diffs() {
         &config,
     )
     .await
-    .expect("inventory even without an IPv6 boot check");
+    .expect("inventory despite setup drift");
     let status = report.machine_setup_status.expect("HPE setup status");
     assert!(!status.is_done);
     assert!(status.diffs.iter().any(|diff| diff.key == "lockdown"));
@@ -323,17 +336,13 @@ async fn unsupported_boot_family_preserves_independent_setup_diffs() {
     assert!(status.diffs.iter().any(|diff| diff.key == "Dhcpv4"
         && diff.expected == "Enabled"
         && diff.actual == "Disabled"));
-    assert_eq!(
+    assert!(
         status
             .diffs
             .iter()
-            .filter(|diff| diff.key == "boot_first")
-            .map(|diff| (diff.expected.as_str(), diff.actual.as_str()))
-            .collect::<Vec<_>>(),
-        [(
-            "IPv6 HTTP on B8:3F:D2:D7:F7:4A",
-            "IPv6 HTTP boot verification is not supported"
-        )]
+            .any(|diff| diff.key == "Ipv6ConfigPolicy"
+                && diff.expected == "Automatic"
+                && diff.actual == "Not provided")
     );
 }
 

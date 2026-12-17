@@ -47,8 +47,9 @@ pub trait EndpointExplorer: Send + Sync + 'static {
     /// synthesized from the supplied MAC for an ad hoc probe. The previous
     /// exploration error informs credential retries to avoid account lockout.
     ///
-    /// The boot family is the host's HTTP boot expectation, not the BMC address
-    /// family. It applies even when the boot NIC is unknown. If the required
+    /// For a managed HPE host the controller's intended NIC and provisioning
+    /// segment take precedence over the supplied probe target and family.
+    /// The family is a host boot policy, not the BMC address family. If the required
     /// reads succeed, unsupported IPv6 verification returns inventory with a
     /// not-ready setup status.
     ///

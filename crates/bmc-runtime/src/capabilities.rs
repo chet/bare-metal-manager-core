@@ -83,10 +83,44 @@ impl<B: Bmc + 'static> BoundDriver<'_, dyn Bios<B>, B> {
     }
 }
 
+impl<B: Bmc + 'static> BoundDriver<'_, dyn BootOrder<B>, B> {
+    /// Whether the selected order driver implements IPv6 HTTP boot promotion.
+    pub fn supports_ipv6_http_boot(&self) -> bool {
+        self.driver.supports_ipv6_http_boot()
+    }
+}
+
+/// IPv6 commissioning needs two independently selectable drivers: one to
+/// enable HTTP boot in BIOS and one to promote the NIC's IPv6 boot option.
+pub(crate) fn missing_ipv6_http_boot_driver<B: Bmc + 'static>(
+    drivers: &bmc_drivers::SelectedDrivers<B>,
+) -> Option<Capability> {
+    if !drivers
+        .boot_order()
+        .is_ok_and(|driver| driver.supports_ipv6_http_boot())
+    {
+        Some(Capability::BootOrder)
+    } else if !drivers
+        .bios()
+        .is_ok_and(|driver| driver.supports_ipv6_http_boot())
+    {
+        Some(Capability::Bios)
+    } else {
+        None
+    }
+}
+
 impl<B: Bmc + 'static> ConnectedBmc<B>
 where
     B::Error: ClassifyBmcError,
 {
+    /// Returns the first selected capability that cannot configure IPv6 HTTP
+    /// boot. Its driver and deciding site rule are in the endpoint selection.
+    /// This local check does not read or modify the BMC.
+    pub fn missing_ipv6_http_boot_driver(&self) -> Option<Capability> {
+        missing_ipv6_http_boot_driver(self.drivers())
+    }
+
     /// Binds `capability`'s selected driver, reporting why there is none.
     fn bind<'a, D: ?Sized>(
         &'a self,

@@ -443,8 +443,33 @@ impl RedfishClient {
         .await
         .map_err(map_nv_redfish_explore_error)?;
 
-        // An IPv6 probe can check NIC settings, but it cannot verify the NIC's boot order.
-        if boot_address_family == IpAddressFamily::Ipv4 {
+        let hpe_ipv6 = boot_address_family == IpAddressFamily::Ipv6
+            && report.vendor == Some(bmc_vendor::BMCVendor::Hpe);
+        if hpe_ipv6 && let Some(connector) = &self.driver_connector {
+            // Inventory can look ready even when the site's rules disable a
+            // capability that the controller needs to apply this same policy.
+            let difference = match connector.missing_ipv6_http_boot_driver(&report) {
+                Ok(None) => None,
+                Ok(Some(capability)) => Some(model::site_explorer::MachineSetupDiff {
+                    key: format!("{capability}_driver"),
+                    expected: "IPv6 HTTP boot support".into(),
+                    actual: format!("Selected {capability} driver does not support IPv6 HTTP boot"),
+                }),
+                Err(error) => Some(model::site_explorer::MachineSetupDiff {
+                    key: "driver_selection".into(),
+                    expected: "IPv6 HTTP boot support".into(),
+                    actual: error.to_string(),
+                }),
+            };
+            if let Some(diff) = difference {
+                let status = report
+                    .machine_setup_status
+                    .get_or_insert_with(Default::default);
+                status.is_done = false;
+                status.diffs.push(diff);
+            }
+        }
+        if boot_address_family == IpAddressFamily::Ipv4 || hpe_ipv6 {
             record_evaluated_boot_interface(report.machine_setup_status.as_mut(), boot_interface);
         }
 

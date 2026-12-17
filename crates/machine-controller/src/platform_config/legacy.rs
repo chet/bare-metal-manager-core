@@ -241,6 +241,10 @@ mod tests {
     }
 
     impl Redfish for HttpBootClient {
+        fn supports_ipv6_http_boot_order(&self) -> bool {
+            true
+        }
+
         fn std_redfish(&self) -> &RedfishStandard {
             unreachable!("family-aware operations must reach the selected client")
         }
@@ -310,6 +314,7 @@ mod tests {
                 }),
                 metrics.instrumentation().clone(),
             );
+            assert!(client.supports_ipv6_http_boot_order());
             let bmc = client.into();
             let check_operation = |operation| {
                 assert_eq!(
@@ -364,11 +369,12 @@ mod tests {
     async fn ipv6_requests_do_not_use_legacy_ipv4_operations() {
         let sim = RedfishSim::default();
         let metrics = MetricsCapture::owned();
-        let bmc = instrument_client(
+        let client = instrument_client(
             simulated_client(&sim).await,
             metrics.instrumentation().clone(),
-        )
-        .into();
+        );
+        assert!(!client.supports_ipv6_http_boot_order());
+        let bmc = client.into();
         sim.set_is_bios_setup(true);
         sim.set_is_boot_order_setup(true);
         let config = MachineStateHandlerSiteConfig::test_default();

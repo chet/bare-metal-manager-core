@@ -40,8 +40,8 @@ use model::machine::{
 use state_controller::state_handler::{StateHandlerContext, StateHandlerError};
 
 use super::bios_config::{
-    BiosConfigJobAdvanceOutcome, BiosConfigOutcome, PollingBiosSetupOutcome,
-    advance_bios_config_job, advance_polling_bios_setup, configure_host_bios,
+    BiosConfigJobAdvanceOutcome, PollingBiosSetupOutcome, advance_bios_config_job,
+    advance_polling_bios_setup, boot_error_for_family, boot_family, configure_host_bios,
     platform_settings_in_effect,
 };
 use super::{
@@ -151,7 +151,21 @@ pub(super) async fn inspect_host_boot_config(
     mh_snapshot: &ManagedHostStateSnapshot,
     boot_interface: &BootInterfaceTarget,
 ) -> Result<HostBootConfigInspection, StateHandlerError> {
-    let is_bios_setup = platform_settings_in_effect(services, bmc, Some(boot_interface)).await?;
+    let family = boot_family(services, bmc, mh_snapshot, Some(boot_interface)).await?;
+    inspect_host_boot_config_for_family(services, bmc, mh_snapshot, boot_interface, family).await
+}
+
+/// Read BIOS and persistent boot order against the same network intent on the
+/// same connection. Callers with their own read deadline retain the chosen family.
+pub(super) async fn inspect_host_boot_config_for_family(
+    services: &MachineStateHandlerServices,
+    bmc: &BackendBmc,
+    mh_snapshot: &ManagedHostStateSnapshot,
+    boot_interface: &BootInterfaceTarget,
+    family: IpAddressFamily,
+) -> Result<HostBootConfigInspection, StateHandlerError> {
+    let is_bios_setup =
+        platform_settings_in_effect(services, bmc, Some(boot_interface), family).await?;
 
     if !is_bios_setup || should_skip_boot_order_remediation(mh_snapshot) {
         return Ok(HostBootConfigInspection {
@@ -160,10 +174,9 @@ pub(super) async fn inspect_host_boot_config(
         });
     }
 
-    let is_boot_order_setup =
-        platform_config::boot_order_in_effect(bmc, boot_interface, IpAddressFamily::Ipv4)
-            .await
-            .map_err(|e| platform_error("is_boot_order_setup", e))?;
+    let is_boot_order_setup = platform_config::boot_order_in_effect(bmc, boot_interface, family)
+        .await
+        .map_err(|e| platform_error("is_boot_order_setup", boot_error_for_family(family, e)))?;
 
     Ok(HostBootConfigInspection {
         is_bios_setup,
@@ -239,6 +252,31 @@ pub(super) async fn check_host_boot_config(
     Ok(HostBootConfigCheckOutcome::Ready(decision))
 }
 
+/// Map the next action for both freshly configured BIOS settings and an
+/// in-flight BIOS job or readback to the lifecycle's persisted stage.
+fn after_bios_step(
+    progress: BiosConfigJobAdvanceOutcome,
+    retry_count: u32,
+) -> HostBootConfigOutcome {
+    match progress {
+        BiosConfigJobAdvanceOutcome::Continue(bios_config_info) => {
+            HostBootConfigOutcome::Continue(HostBootConfigStage::WaitingForBiosJob {
+                bios_config_info,
+            })
+        }
+        BiosConfigJobAdvanceOutcome::Done => {
+            HostBootConfigOutcome::Continue(HostBootConfigStage::PollingBiosSetup { retry_count })
+        }
+        BiosConfigJobAdvanceOutcome::Failed { failure } => {
+            HostBootConfigOutcome::Failed { failure }
+        }
+        BiosConfigJobAdvanceOutcome::Wait(reason) => HostBootConfigOutcome::Wait(reason),
+        BiosConfigJobAdvanceOutcome::RetryPlatformConfiguration { retry_count } => {
+            HostBootConfigOutcome::Continue(HostBootConfigStage::ConfigureBios { retry_count })
+        }
+    }
+}
+
 /// Runs one lifecycle-neutral host boot-configuration stage.
 ///
 /// Called by the host-init, assigned-instance, DPU-reprovision, and validation
@@ -259,7 +297,7 @@ pub(super) async fn run_host_boot_config_stage(
             let boot_interface =
                 resolve_boot_interface_for_step(ctx, mh_snapshot, explicit_target).await?;
             let boot_interface = boot_interface.into_target();
-            match configure_host_bios(
+            let progress = configure_host_bios(
                 ctx,
                 reachability_params,
                 bmc,
@@ -267,42 +305,15 @@ pub(super) async fn run_host_boot_config_stage(
                 boot_interface.as_ref(),
                 retry_count,
             )
-            .await?
-            {
-                BiosConfigOutcome::Applied(bios_config_info) => {
-                    Ok(HostBootConfigOutcome::Continue(
-                        HostBootConfigStage::WaitingForBiosJob { bios_config_info },
-                    ))
-                }
-                BiosConfigOutcome::WaitingForBmc(reason)
-                | BiosConfigOutcome::WaitingForReboot(reason) => {
-                    Ok(HostBootConfigOutcome::Wait(reason))
-                }
-            }
+            .await?;
+            Ok(after_bios_step(progress, retry_count))
         }
         HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
             let retry_count = bios_config_info.retry_count;
-            match advance_bios_config_job(ctx, bmc, mh_snapshot, bios_config_info).await? {
-                BiosConfigJobAdvanceOutcome::Continue(bios_config_info) => {
-                    Ok(HostBootConfigOutcome::Continue(
-                        HostBootConfigStage::WaitingForBiosJob { bios_config_info },
-                    ))
-                }
-                BiosConfigJobAdvanceOutcome::Done => Ok(HostBootConfigOutcome::Continue(
-                    HostBootConfigStage::PollingBiosSetup { retry_count },
-                )),
-                BiosConfigJobAdvanceOutcome::Failed { failure } => {
-                    Ok(HostBootConfigOutcome::Failed { failure })
-                }
-                BiosConfigJobAdvanceOutcome::Wait(reason) => {
-                    Ok(HostBootConfigOutcome::Wait(reason))
-                }
-                BiosConfigJobAdvanceOutcome::RetryPlatformConfiguration { retry_count } => {
-                    Ok(HostBootConfigOutcome::Continue(
-                        HostBootConfigStage::ConfigureBios { retry_count },
-                    ))
-                }
-            }
+            let progress =
+                advance_bios_config_job(ctx, bmc, mh_snapshot, explicit_target, bios_config_info)
+                    .await?;
+            Ok(after_bios_step(progress, retry_count))
         }
         HostBootConfigStage::PollingBiosSetup { retry_count } => {
             let boot_interface =
@@ -394,6 +405,7 @@ fn set_boot_order_info(retry_count: u32) -> SetBootOrderInfo {
         set_boot_order_jid: None,
         set_boot_order_state: SetBootOrderState::SetBootOrder,
         retry_count,
+        ilo_recovery: None,
     }
 }
 
@@ -610,6 +622,7 @@ mod tests {
                 set_boot_order_jid: None,
                 set_boot_order_state,
                 retry_count: 0,
+                ilo_recovery: None,
             },
         };
 

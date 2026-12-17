@@ -109,6 +109,8 @@ use crate::tests::common::api_fixtures::{
 use crate::tests::common::attestation::spdm_attestation_run_to_failed_then_to_success;
 use crate::tests::instance_ipxe_behaviors::create_instance;
 
+mod hpe_boot;
+
 async fn discover_dpu_bmc_ip_for_machine_creator_state_test(
     env: &TestEnv,
     bmc_mac_address: MacAddress,
@@ -4178,6 +4180,7 @@ async fn set_host_stuck_in_set_boot_order(env: &TestEnv, host_id: impl MachineId
             machine_state: MachineState::SetBootOrder {
                 set_boot_order_info: Some(SetBootOrderInfo {
                     set_boot_order_jid: None,
+                    ilo_recovery: None,
                     set_boot_order_state: SetBootOrderState::SetBootOrder,
                     retry_count: 0,
                 }),
@@ -5912,6 +5915,7 @@ async fn test_ready_boot_config_lock_host_is_restart_safe(pool: sqlx::PgPool) {
     let recovery = Some(ReadyBootLockdownRecovery {
         started_at: Utc::now(),
         full_policy_required: true,
+        final_inspection_started_at: None,
     });
     let env = create_zero_dpu_test_env(pool).await;
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
@@ -5972,6 +5976,7 @@ async fn test_ready_boot_config_lock_host_waits_for_redfish_access(pool: sqlx::P
     let recovery = Some(ReadyBootLockdownRecovery {
         started_at: Utc::now(),
         full_policy_required: true,
+        final_inspection_started_at: None,
     });
     let env = create_zero_dpu_test_env(pool).await;
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
@@ -6074,6 +6079,7 @@ async fn test_ready_boot_full_lockdown_disabled_keeps_legacy_state(pool: sqlx::P
             recovery: Some(ReadyBootLockdownRecovery {
                 started_at: Utc::now(),
                 full_policy_required: false,
+                final_inspection_started_at: None,
             }),
         },
     };
@@ -6165,6 +6171,7 @@ async fn test_ready_boot_full_lockdown_rejects_unsupported_platform(pool: sqlx::
             let recovery = Some(ReadyBootLockdownRecovery {
                 started_at: Utc::now(),
                 full_policy_required: stage.is_some(),
+                final_inspection_started_at: None,
             });
             let post_lock_action = Some(ReadyBootConfigPostLockAction::Convergence {
                 failure: "original failure".to_string(),
@@ -6263,6 +6270,7 @@ async fn ready_boot_config_waits_for_observed_lockdown_before_verifying(
     let recovery = Some(ReadyBootLockdownRecovery {
         started_at: Utc::now(),
         full_policy_required: false,
+        final_inspection_started_at: None,
     });
     let mut config = get_config();
     config
@@ -6476,6 +6484,7 @@ async fn test_ready_boot_lockdown_deadline_parks_without_effects(pool: sqlx::PgP
                     *recovery = Some(ReadyBootLockdownRecovery {
                         started_at,
                         full_policy_required: strict,
+                        final_inspection_started_at: None,
                     });
                 }
                 _ => unreachable!(),
@@ -6553,6 +6562,7 @@ fn ready_boot_lock_host(
             recovery: Some(ReadyBootLockdownRecovery {
                 started_at,
                 full_policy_required: false,
+                final_inspection_started_at: None,
             }),
         },
     }
@@ -6695,6 +6705,7 @@ async fn test_ready_boot_full_lockdown_requires_final_security_observation(pool:
                 recovery: Some(ReadyBootLockdownRecovery {
                     started_at: Utc::now(),
                     full_policy_required: true,
+                    final_inspection_started_at: None,
                 }),
             },
         };
@@ -6734,6 +6745,7 @@ async fn test_ready_boot_full_lockdown_retries_unsubmitted_restart(pool: sqlx::P
     let recovery = Some(ReadyBootLockdownRecovery {
         started_at: Utc::now(),
         full_policy_required: true,
+        final_inspection_started_at: None,
     });
     let env = create_zero_dpu_test_env(pool).await;
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
@@ -6911,6 +6923,7 @@ async fn test_ready_boot_full_lockdown_captures_new_failure_without_skipping_res
     let recovery = Some(ReadyBootLockdownRecovery {
         started_at: Utc::now(),
         full_policy_required: true,
+        final_inspection_started_at: None,
     });
     let env = create_zero_dpu_test_env(pool).await;
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
@@ -7128,6 +7141,7 @@ async fn test_ready_boot_full_lockdown_preserves_failure_and_captured_target(poo
     let recovery = Some(ReadyBootLockdownRecovery {
         started_at: Utc::now(),
         full_policy_required: true,
+        final_inspection_started_at: None,
     });
     let env = create_zero_dpu_test_env(pool).await;
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
@@ -7372,6 +7386,7 @@ async fn run_wait_for_set_boot_order_job_scheduled(
             machine_state: MachineState::SetBootOrder {
                 set_boot_order_info: Some(SetBootOrderInfo {
                     set_boot_order_jid: Some(TEST_BOOT_ORDER_JOB_ID.to_string()),
+                    ilo_recovery: None,
                     set_boot_order_state: SetBootOrderState::WaitForSetBootOrderJobScheduled,
                     retry_count,
                 }),
@@ -7553,6 +7568,7 @@ async fn test_check_boot_order_repairs_bios_drift_after_order_reboot(pool: sqlx:
             machine_state: MachineState::SetBootOrder {
                 set_boot_order_info: Some(SetBootOrderInfo {
                     set_boot_order_jid: None,
+                    ilo_recovery: None,
                     set_boot_order_state: SetBootOrderState::CheckBootOrder,
                     retry_count: 2,
                 }),
@@ -7605,6 +7621,7 @@ async fn test_check_boot_order_bios_drift_exhausts_convergence_budget(pool: sqlx
             machine_state: MachineState::SetBootOrder {
                 set_boot_order_info: Some(SetBootOrderInfo {
                     set_boot_order_jid: None,
+                    ilo_recovery: None,
                     set_boot_order_state: SetBootOrderState::CheckBootOrder,
                     retry_count: 3,
                 }),
@@ -7667,6 +7684,7 @@ async fn test_check_boot_order_respects_configured_convergence_budget(pool: sqlx
             machine_state: MachineState::SetBootOrder {
                 set_boot_order_info: Some(SetBootOrderInfo {
                     set_boot_order_jid: None,
+                    ilo_recovery: None,
                     set_boot_order_state: SetBootOrderState::CheckBootOrder,
                     retry_count: 1,
                 }),
@@ -7749,6 +7767,7 @@ async fn test_check_boot_order_allows_configured_budget_above_legacy_limit(pool:
             machine_state: MachineState::SetBootOrder {
                 set_boot_order_info: Some(SetBootOrderInfo {
                     set_boot_order_jid: None,
+                    ilo_recovery: None,
                     set_boot_order_state: SetBootOrderState::CheckBootOrder,
                     retry_count: 3,
                 }),
@@ -7906,6 +7925,7 @@ async fn test_legacy_http_boot_wait_migrates_to_shared_bios_repair(pool: sqlx::P
         machine_state: MachineState::SetBootOrder {
             set_boot_order_info: Some(SetBootOrderInfo {
                 set_boot_order_jid: None,
+                ilo_recovery: None,
                 set_boot_order_state: SetBootOrderState::WaitForHttpBootDeviceApplied,
                 retry_count,
             }),

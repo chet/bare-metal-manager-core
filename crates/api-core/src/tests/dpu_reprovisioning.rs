@@ -74,6 +74,7 @@ fn reprovision_set_host_boot_order_state(
             set_boot_order_jid: None,
             set_boot_order_state,
             retry_count: 0,
+            ilo_recovery: None,
         },
     }
 }

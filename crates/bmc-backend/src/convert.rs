@@ -49,10 +49,16 @@ pub fn platform_error(error: RedfishError) -> PlatformError {
             response_body,
             ..
         } => PlatformError::from_http_response(status_code.as_u16(), &response_body),
-        // No boot order was written; reading it again on a later poll can succeed.
-        RedfishError::BootOrderChanged
-        | RedfishError::BootOrderRevisionUnavailable
-        | RedfishError::BootOrderWriteDuringPost => PlatformError::NotReady {
+        // Churn and a missing System revision prevent the PATCH. A refusal
+        // during POST arrives after dispatch and needs read-back instead.
+        RedfishError::BootOrderChanged | RedfishError::BootOrderRevisionUnavailable => {
+            PlatformError::NotSent {
+                source: Box::new(PlatformError::NotReady {
+                    message: error.to_string(),
+                }),
+            }
+        }
+        RedfishError::BootOrderWriteDuringPost => PlatformError::NotReady {
             message: error.to_string(),
         },
         // libredfish reports a 409 response this way.

@@ -136,6 +136,9 @@ pub(super) async fn observe_verified_boot_interface(
             .await
         {
             Ok(boot_config_inspection) => boot_config_inspection,
+            // A site rule cannot be retried into supporting IPv6. Surface the
+            // configuration error without recording drift or disrupting an assigned host.
+            Err(error @ StateHandlerError::ManualInterventionRequired(_)) => return Err(error),
             Err(error) => {
                 tracing::warn!(
                     machine_id = %host.id,

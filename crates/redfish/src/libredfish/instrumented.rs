@@ -525,6 +525,10 @@ impl Redfish for InstrumentedRedfish {
 
     // MARK: - Local capability checks
 
+    fn supports_ipv6_http_boot_order(&self) -> bool {
+        self.inner.supports_ipv6_http_boot_order()
+    }
+
     fn ac_powercycle_supported_by_power(&self) -> bool {
         // No BMC I/O happens here, so there is no external call to meter.
         self.inner.ac_powercycle_supported_by_power()

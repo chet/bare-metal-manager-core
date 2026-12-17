@@ -44,6 +44,8 @@ type BmcRootCredentialLoader = dyn Fn(MacAddress) -> BoxFuture<'static, Result<C
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointExplorationCall {
     pub ip_address: IpAddr,
+    /// Owner of the stored BMC interface, if one was supplied to the probe.
+    pub bmc_machine_id: Option<carbide_uuid::machine::MachineId>,
     pub boot_interface: Option<BootInterfaceTarget>,
     /// HTTP boot family requested for the host, independent of the BMC address.
     pub boot_address_family: IpAddressFamily,
@@ -241,7 +243,7 @@ impl EndpointExplorer for MockEndpointExplorer {
     async fn explore_endpoint(
         &self,
         bmc_ip_address: SocketAddr,
-        _interface: &MachineInterfaceSnapshot,
+        interface: &MachineInterfaceSnapshot,
         _expected: Option<&ExpectedEntity>,
         _last_error: Option<&EndpointExplorationError>,
         boot_interface: Option<&BootInterfaceTarget>,
@@ -255,6 +257,13 @@ impl EndpointExplorer for MockEndpointExplorer {
             .unwrap()
             .push(EndpointExplorationCall {
                 ip_address: bmc_ip_address.ip(),
+                bmc_machine_id: if interface.interface_type
+                    == model::machine_interface::InterfaceType::Bmc
+                {
+                    interface.machine_id
+                } else {
+                    None
+                },
                 boot_interface: boot_interface.cloned(),
                 boot_address_family,
                 sitewide_bmc_password_version: sitewide_bmc_password

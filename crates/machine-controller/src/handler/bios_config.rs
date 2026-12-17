@@ -20,11 +20,12 @@
 
 use bmc_backend::{BackendBmc, idrac_job};
 use bmc_platform::{
-    IpAddressFamily, OperationStatus, PlatformError, PowerState, ResetType, VendorJobId,
+    DriverOutcome, IpAddressFamily, OperationStatus, PlatformError, PowerState, ResetType,
+    VendorJobId,
 };
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use eyre::eyre;
 use model::machine::{
     BiosConfigInfo, BiosConfigState, ManagedHostState, ManagedHostStateSnapshot,
@@ -42,17 +43,10 @@ use crate::context::{MachineStateHandlerContextObjects, MachineStateHandlerServi
 use crate::platform_config;
 use crate::redfish::{power_state_name, reset_bmc};
 
-/// Outcome of configure_host_bios function.
-pub(super) enum BiosConfigOutcome {
-    WaitingForBmc(String),
-    WaitingForReboot(String),
-    Applied(BiosConfigInfo),
-}
-
-/// Outcome of advancing the BIOS config job state machine (Dell: wait for BIOS PATCH job before boot order).
+/// Next action after applying BIOS settings, polling a vendor job, or reading back iLO.
 pub(super) enum BiosConfigJobAdvanceOutcome {
     Continue(BiosConfigInfo),
-    /// Dell BIOS job completed; proceed to verify settings via PollingBiosSetup.
+    /// Proceed to verify settings via PollingBiosSetup.
     Done,
     Failed {
         failure: String,
@@ -101,6 +95,64 @@ fn bmc_unavailable(error: &PlatformError) -> bool {
     )
 }
 
+/// Resolve the host NIC's provisioning family before it has a lease. Identify
+/// iLO independently of its native driver rules: disabling a capability must
+/// not quietly turn an IPv6-only provisioning network into an IPv4 request.
+pub(super) async fn boot_family(
+    services: &MachineStateHandlerServices,
+    bmc: &BackendBmc,
+    mh_snapshot: &ManagedHostStateSnapshot,
+    boot_interface: Option<&BootInterfaceTarget>,
+) -> Result<IpAddressFamily, StateHandlerError> {
+    let Some(target) = boot_interface.filter(|_| uses_ilo_boot_order(bmc)) else {
+        return Ok(IpAddressFamily::Ipv4);
+    };
+    let host_id = *mh_snapshot.host_snapshot.id;
+    let family = db::machine_interface::firmware_boot_family(
+        &mut services.db_reader.clone(),
+        host_id,
+        target.mac_address(),
+    )
+    .await?;
+    if family == IpAddressFamily::Ipv6
+        && let BackendBmc::Drivers(connected) = bmc
+        && let Some(capability) = connected.missing_ipv6_http_boot_driver()
+    {
+        let selection = connected.endpoint().selection();
+        let driver = selection.drivers.get(capability);
+        let rule = selection.rule_for(capability).unwrap_or("compiled default");
+        return Err(StateHandlerError::ManualInterventionRequired(format!(
+            "Host {host_id} requires IPv6 HTTP boot; {capability} selection {driver} from rule {rule} does not support it"
+        )));
+    }
+    Ok(family)
+}
+
+/// Use the same identity as the native iLO rule. With libredfish the selected
+/// vendor implementation owns the support predicate, including before Scout runs.
+pub(super) fn uses_ilo_boot_order(bmc: &BackendBmc) -> bool {
+    match bmc {
+        BackendBmc::Libredfish(client) => client.supports_ipv6_http_boot_order(),
+        BackendBmc::Drivers(connected) => {
+            bmc_platform::IdentityMatcher::vendor("HPE").matches(connected.endpoint().identity())
+        }
+    }
+}
+
+/// Firmware error bodies can contain the full boot URI. Keep the error class
+/// and transport status for operators, without persisting firmware-supplied text.
+pub(super) fn boot_error_for_family(
+    family: IpAddressFamily,
+    error: PlatformError,
+) -> PlatformError {
+    match family {
+        IpAddressFamily::Ipv4 => error,
+        IpAddressFamily::Ipv6 => error.map_messages(&mut |_| "details omitted".into()),
+    }
+}
+
+/// Apply settings for this host. Only the IPv4 path retains the historical
+/// workaround of restarting after an unexpected setup failure.
 pub(super) async fn configure_host_bios(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     reachability_params: &ReachabilityParams,
@@ -108,13 +160,25 @@ pub(super) async fn configure_host_bios(
     mh_snapshot: &ManagedHostStateSnapshot,
     boot_interface: Option<&BootInterfaceTarget>,
     retry_count: u32,
-) -> Result<BiosConfigOutcome, StateHandlerError> {
+) -> Result<BiosConfigJobAdvanceOutcome, StateHandlerError> {
+    let family = boot_family(ctx.services, bmc, mh_snapshot, boot_interface).await?;
+    if family == IpAddressFamily::Ipv6 {
+        return configure_ilo_ipv6_bios(
+            ctx.services,
+            bmc,
+            mh_snapshot,
+            boot_interface,
+            retry_count,
+            None,
+        )
+        .await;
+    }
     let applied = platform_config::apply(
         bmc,
         &ctx.services.site_config,
         boot_interface,
         mh_snapshot.host_snapshot.associated_dpu_machine_ids().len(),
-        IpAddressFamily::Ipv4,
+        family,
     )
     .await;
     let outcome = match applied {
@@ -124,7 +188,7 @@ pub(super) async fn configure_host_bios(
                 error = %e,
                 "applying the platform settings failed because the BMC did not answer. retrying without restarting the host"
             );
-            return Ok(BiosConfigOutcome::WaitingForBmc(format!(
+            return Ok(BiosConfigJobAdvanceOutcome::Wait(format!(
                 "applying the platform settings failed: {e}; waiting for the BMC to answer"
             )));
         }
@@ -165,40 +229,116 @@ pub(super) async fn configure_host_bios(
                 )
                 .await?
             };
-            return Ok(BiosConfigOutcome::WaitingForReboot(format!(
+            return Ok(BiosConfigJobAdvanceOutcome::Wait(format!(
                 "applying the platform settings failed: {e}; triggered host reboot: {reboot_status:#?}"
             )));
         }
         Ok(outcome) => outcome,
     };
 
-    let bios_job_id = platform_config::vendor_job_id(&outcome).map(|job_id| job_id.to_string());
+    Ok(acknowledged_bios_apply(&outcome, retry_count))
+}
+
+/// Determine whether an acknowledged BIOS apply needs an immediate restart
+/// or polling a vendor job before the restart.
+fn acknowledged_bios_apply(
+    outcome: &DriverOutcome,
+    retry_count: u32,
+) -> BiosConfigJobAdvanceOutcome {
+    let bios_job_id = platform_config::vendor_job_id(outcome).map(|job_id| job_id.to_string());
     let bios_config_state = if bios_job_id.is_some() {
         BiosConfigState::WaitForBiosJobScheduled
     } else {
         BiosConfigState::RebootHost
     };
-    Ok(BiosConfigOutcome::Applied(BiosConfigInfo {
+    BiosConfigJobAdvanceOutcome::Continue(BiosConfigInfo {
         bios_job_id,
         bios_config_state,
+        retry_count,
+    })
+}
+
+/// An uncertain iLO apply may already have succeeded. Read active settings
+/// before applying again; neither an unreadable setting nor a refusal permits
+/// a restart. Only time since the first failed read or apply spends this budget.
+async fn configure_ilo_ipv6_bios(
+    services: &MachineStateHandlerServices,
+    bmc: &BackendBmc,
+    mh_snapshot: &ManagedHostStateSnapshot,
+    target: Option<&BootInterfaceTarget>,
+    retry_count: u32,
+    started_at: Option<DateTime<Utc>>,
+) -> Result<BiosConfigJobAdvanceOutcome, StateHandlerError> {
+    let family = IpAddressFamily::Ipv6;
+    let threshold = services
+        .site_config
+        .machine_state_controller
+        .polling_bios_setup_stuck_threshold;
+    let deadline_reached = || started_at.is_some_and(|start| Utc::now() >= start + threshold);
+    let state = match platform_settings_in_effect(services, bmc, target, family).await {
+        Ok(true) => return Ok(BiosConfigJobAdvanceOutcome::Done),
+        Ok(false) if deadline_reached() => "active settings still differ".to_string(),
+        Ok(false) => match platform_config::apply(
+            bmc,
+            &services.site_config,
+            target,
+            mh_snapshot.host_snapshot.associated_dpu_machine_ids().len(),
+            family,
+        )
+        .await
+        {
+            Ok(outcome) => return Ok(acknowledged_bios_apply(&outcome, retry_count)),
+            Err(PlatformError::Unsupported) => {
+                return Err(StateHandlerError::ManualInterventionRequired(
+                    "The selected iLO firmware cannot apply the required IPv6 HTTP boot settings"
+                        .into(),
+                ));
+            }
+            Err(e) => format!("apply failed: {}", boot_error_for_family(family, e)),
+        },
+        Err(e @ StateHandlerError::ManualInterventionRequired(_)) => return Err(e),
+        Err(e) => format!("could not read active settings: {e}"),
+    };
+    if deadline_reached() {
+        return Err(StateHandlerError::ManualInterventionRequired(format!(
+            "iLO IPv6 BIOS settings did not converge within {} minutes of the first failure: {state}",
+            threshold.num_minutes(),
+        )));
+    }
+    if started_at.is_some() {
+        return Ok(BiosConfigJobAdvanceOutcome::Wait(format!(
+            "Waiting to read back iLO IPv6 BIOS settings: {state}"
+        )));
+    }
+    tracing::warn!(machine_id = %mh_snapshot.host_snapshot.id, reason = %state, "Starting iLO IPv6 BIOS readback");
+    Ok(BiosConfigJobAdvanceOutcome::Continue(BiosConfigInfo {
+        bios_job_id: None,
+        bios_config_state: BiosConfigState::AwaitingIloIpv6BiosReadback {
+            started_at: Utc::now(),
+        },
         retry_count,
     }))
 }
 
-/// Whether the platform settings are in effect on `mh_snapshot`'s host.
+/// Read the active platform settings for the requested NIC and family.
 pub(super) async fn platform_settings_in_effect(
     services: &MachineStateHandlerServices,
     bmc: &BackendBmc,
     boot_interface: Option<&BootInterfaceTarget>,
+    family: IpAddressFamily,
 ) -> Result<bool, StateHandlerError> {
-    platform_config::in_effect(
-        bmc,
-        &services.site_config,
-        boot_interface,
-        IpAddressFamily::Ipv4,
-    )
-    .await
-    .map_err(|e| platform_error("is_bios_setup", e))
+    platform_config::in_effect(bmc, &services.site_config, boot_interface, family)
+        .await
+        .map_err(|e| {
+            if family == IpAddressFamily::Ipv6 && matches!(e, PlatformError::Unsupported) {
+                StateHandlerError::ManualInterventionRequired(
+                    "The selected iLO firmware cannot verify the required IPv6 HTTP boot settings"
+                        .into(),
+                )
+            } else {
+                platform_error("is_bios_setup", boot_error_for_family(family, e))
+            }
+        })
 }
 
 /// Advance one step of the BIOS config job wait state machine.
@@ -206,10 +346,33 @@ pub(super) async fn advance_bios_config_job(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     bmc: &BackendBmc,
     mh_snapshot: &ManagedHostStateSnapshot,
+    explicit_target: Option<&BootInterfaceTarget>,
     info: BiosConfigInfo,
 ) -> Result<BiosConfigJobAdvanceOutcome, StateHandlerError> {
     let machine_controller_config = &ctx.services.site_config.machine_state_controller;
     match info.bios_config_state {
+        BiosConfigState::AwaitingIloIpv6BiosReadback { started_at } => {
+            let target = super::resolve_boot_interface_for_step(ctx, mh_snapshot, explicit_target)
+                .await?
+                .into_target();
+            if boot_family(ctx.services, bmc, mh_snapshot, target.as_ref()).await?
+                != IpAddressFamily::Ipv6
+            {
+                // Never reapply IPv6 using a stale NIC or provisioning network.
+                return Ok(BiosConfigJobAdvanceOutcome::RetryPlatformConfiguration {
+                    retry_count: info.retry_count,
+                });
+            }
+            configure_ilo_ipv6_bios(
+                ctx.services,
+                bmc,
+                mh_snapshot,
+                target.as_ref(),
+                info.retry_count,
+                Some(started_at),
+            )
+            .await
+        }
         BiosConfigState::WaitForBiosJobScheduled => {
             let (job_id, job_status) = read_bios_job(bmc, mh_snapshot, &info).await?;
             let job_status = job_status.map_err(|e| platform_error("get_job_state", e))?;
@@ -459,14 +622,8 @@ pub(super) async fn advance_polling_bios_setup(
     let machine_controller_config = &services.site_config.machine_state_controller;
     let stuck_for = mh_snapshot.host_snapshot.state.version.since_state_change();
 
-    match platform_config::in_effect(
-        bmc,
-        &services.site_config,
-        boot_interface,
-        IpAddressFamily::Ipv4,
-    )
-    .await
-    {
+    let family = boot_family(services, bmc, mh_snapshot, boot_interface).await?;
+    match platform_settings_in_effect(services, bmc, boot_interface, family).await {
         Ok(true) => {
             tracing::info!("BIOS setup verified successfully");
             Ok(PollingBiosSetupOutcome::Verified)
@@ -481,6 +638,16 @@ pub(super) async fn advance_polling_bios_setup(
             }
             Ok(PollingBiosSetupOutcome::Wait(format!(
                 "Polling BIOS setup status, waiting for settings to be applied (retry_count={retry_count})"
+            )))
+        }
+        Err(e @ StateHandlerError::ManualInterventionRequired(_)) => Err(e),
+        Err(e)
+            if family == IpAddressFamily::Ipv6
+                && stuck_for >= machine_controller_config.polling_bios_setup_stuck_threshold =>
+        {
+            Err(StateHandlerError::ManualInterventionRequired(format!(
+                "Cannot verify iLO IPv6 BIOS settings after {} minutes: {e}",
+                stuck_for.num_minutes()
             )))
         }
         Err(e) => {
@@ -537,14 +704,8 @@ pub(super) async fn handle_bios_setup_failed_recovery(
         super::resolve_boot_interface_for_step(ctx, mh_snapshot, explicit_target).await?;
     let boot_interface = boot_interface.into_target();
     let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
-    match platform_config::in_effect(
-        &bmc,
-        &ctx.services.site_config,
-        boot_interface.as_ref(),
-        IpAddressFamily::Ipv4,
-    )
-    .await
-    {
+    let family = boot_family(ctx.services, &bmc, mh_snapshot, boot_interface.as_ref()).await?;
+    match platform_settings_in_effect(ctx.services, &bmc, boot_interface.as_ref(), family).await {
         Ok(true) => {
             tracing::info!("BIOS setup verified after manual remediation; resuming state machine");
             Ok(StateHandlerOutcome::transition(recovered_state))

@@ -42,11 +42,13 @@ pub use capabilities::{
     BootProgress, BootProgressTypes, Console, ConsoleFallback, ConsoleSpec, ConsoleSpecError,
     ConsoleState, ConsoleStatus, CurrentBootOrder, Dpu, DpuStatus, EscapeSeq, EvidenceProgress,
     Firmware, FirmwareComponent, FirmwareFile, FirmwareUpload, FixedBiosSettings,
-    HostPrivilegeLevel, HpeBootOrder, ImageUpdate, Lockdown, LockdownDesiredState, LockdownScope,
-    LockdownState, LockdownStatus, ManagerSettings, ManagerSettingsDiff, ManagerSettingsStatus,
-    NicMode, NonEmptyBytes, NonEmptyBytesError, OemBootOrder, Power, RshimState, SecureBoot,
-    SecureBootStatus, SshShellSpec, Storage, SuperNic, TimeStatus, gbx00_http_boot_option_matches,
-    gbx00_ordered_boot_options, hpe_http_boot_option_matches, matches_http_ipv4_device_path,
+    HPE_IPV6_BOOT_POLICY, HostPrivilegeLevel, HpeBootOrder, ImageUpdate, Lockdown,
+    LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus, ManagerSettings,
+    ManagerSettingsDiff, ManagerSettingsStatus, NicMode, NonEmptyBytes, NonEmptyBytesError,
+    OemBootOrder, Power, RshimState, SecureBoot, SecureBootStatus, SshShellSpec, Storage, SuperNic,
+    TimeStatus, gbx00_http_boot_option_matches, gbx00_ordered_boot_options,
+    hpe_http_boot_option_matches, hpe_http_boot_option_matches_for_family,
+    matches_http_ipv4_device_path,
 };
 /// The address family requested for host network boot, independent of the BMC address.
 pub use carbide_network::ip::IpAddressFamily;

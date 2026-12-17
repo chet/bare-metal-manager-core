@@ -37,8 +37,9 @@ pub use bmc_control::{
 };
 pub use boot_order::{
     BootInterfaceSelector, BootOrder, BootOrderEntry, BootOrderStatus, CurrentBootOrder,
-    HpeBootOrder, OemBootOrder, gbx00_http_boot_option_matches, gbx00_ordered_boot_options,
-    hpe_http_boot_option_matches, matches_http_ipv4_device_path,
+    HPE_IPV6_BOOT_POLICY, HpeBootOrder, OemBootOrder, gbx00_http_boot_option_matches,
+    gbx00_ordered_boot_options, hpe_http_boot_option_matches,
+    hpe_http_boot_option_matches_for_family, matches_http_ipv4_device_path,
 };
 pub use console::{
     Console, ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState, ConsoleStatus,

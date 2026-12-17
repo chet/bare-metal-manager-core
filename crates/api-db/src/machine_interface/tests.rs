@@ -185,6 +185,128 @@ fn managed_segment(
     }
 }
 
+/// A first lease must not be a prerequisite for selecting IPv6. Before promotion only
+/// the segment type is known; afterwards the assigned segment decides the family.
+#[crate::sqlx_test]
+async fn firmware_boot_family_uses_the_predicted_then_owned_segment(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = MachineId::new(
+        MachineIdSource::ProductBoardChassisSerial,
+        [17; 32],
+        MachineType::Host,
+    );
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 17]);
+    let mut txn = pool.txn_begin().await?;
+    sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+        .bind(host)
+        .execute(txn.as_mut())
+        .await?;
+    db::predicted_machine_interface::create(
+        NewPredictedMachineInterface {
+            machine_id: &host,
+            mac_address: mac,
+            expected_network_segment_type: NetworkSegmentType::HostInband,
+            boot_interface_id: None,
+            primary_interface: true,
+        },
+        txn.as_mut(),
+    )
+    .await?;
+
+    let segment = |name, prefix| {
+        managed_segment(
+            name,
+            prefix,
+            NetworkSegmentType::HostInband,
+            AllocationStrategy::Dynamic,
+        )
+    };
+    let ready = NetworkSegmentControllerState::Ready;
+    let first = db::network_segment::persist(
+        segment("first", "2001:db8:1::/64"),
+        txn.as_mut(),
+        ready.clone(),
+    )
+    .await?;
+    // The network is IPv6-only even though neither MAC has leased an address.
+    // Only the predicted MAC belongs to this host.
+    for (boot_mac, expected) in [
+        (mac, IpAddressFamily::Ipv6),
+        (MacAddress::new([2, 0, 0, 0, 0, 18]), IpAddressFamily::Ipv4),
+    ] {
+        assert_eq!(
+            firmware_boot_family(txn.as_mut(), host, boot_mac).await?,
+            expected
+        );
+    }
+    db::network_segment::mark_as_deleted(&first, txn.as_mut()).await?;
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), host, mac).await?,
+        IpAddressFamily::Ipv4,
+        "a draining IPv6 segment is not a live provisioning network"
+    );
+
+    let live = db::network_segment::persist(
+        segment("live", "2001:db8:2::/64"),
+        txn.as_mut(),
+        ready.clone(),
+    )
+    .await?;
+    let v4 =
+        db::network_segment::persist(segment("old", "192.0.2.0/24"), txn.as_mut(), ready).await?;
+    db::network_segment::mark_as_deleted(&v4, txn.as_mut()).await?;
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), host, mac).await?,
+        IpAddressFamily::Ipv4,
+        "a relay can still select the draining IPv4 segment"
+    );
+
+    // The assigned row wins over all the other segments of the predicted type,
+    // including the draining IPv4 segment. The NIC still has no lease.
+    let nic = insert_machine_interface(
+        txn.as_mut(),
+        &live.id,
+        &mac,
+        "boot-nic".into(),
+        None,
+        true,
+        InterfaceType::Data,
+    )
+    .await?;
+    associate_interface_with_machine(
+        &nic,
+        MachineInterfaceAssociation::Machine(host),
+        txn.as_mut(),
+    )
+    .await?;
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), host, mac).await?,
+        IpAddressFamily::Ipv6
+    );
+
+    // A second prefix on that same assigned segment changes the firmware policy to
+    // IPv4 without any change to the NIC or its leases.
+    db::network_prefix::create_for(
+        txn.as_mut(),
+        &live.id,
+        &[NewNetworkPrefix {
+            prefix: "198.51.100.0/24".parse()?,
+            gateway: None,
+            dhcpv6_link_address: None,
+            num_reserved: 0,
+        }],
+        None,
+    )
+    .await?;
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), host, mac).await?,
+        IpAddressFamily::Ipv4
+    );
+    txn.rollback().await?;
+    Ok(())
+}
+
 /// Persist the DPU required for association and provide its host MAC through topology data.
 async fn create_proactive_discovery_dpu(
     txn: &mut PgConnection,

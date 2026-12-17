@@ -1003,6 +1003,44 @@ pub(crate) fn record_machine_identity(
     .record_on(&tracing::Span::current());
 }
 
+/// Use the same NIC as the machine controller: the desired target first,
+/// then the host's own boot interface or its pre-lease prediction. A BMC
+/// interface belongs to a different network than the NIC being configured.
+async fn managed_boot_network(
+    pool: &PgPool,
+    host: carbide_uuid::machine::HostMachineId,
+) -> db::DatabaseResult<(Option<BootInterfaceTarget>, IpAddressFamily)> {
+    let target = if let Some(desired) = db::machine_desired_boot_interface::get(pool, &host).await?
+    {
+        Some(desired.value.into())
+    } else {
+        let interfaces = db::machine_interface::MachineInterfaces::load(
+            &mut db::db_read::PgPoolReader::from(pool.clone()),
+            &host,
+        )
+        .await?;
+        let candidate = interfaces
+            .boot_interface()
+            .map(|row| (row.mac_address, row.boot_interface()))
+            .or_else(|| {
+                interfaces
+                    .boot_prediction()
+                    .map(|pred| (pred.mac_address, pred.boot_interface()))
+            });
+        candidate.map(|(mac, pair)| {
+            pair.map_or(BootInterfaceTarget::MacOnly(mac), BootInterfaceTarget::Pair)
+        })
+    };
+    let family = match &target {
+        Some(target) => {
+            db::machine_interface::firmware_boot_family(pool, host.into(), target.mac_address())
+                .await?
+        }
+        None => IpAddressFamily::Ipv4,
+    };
+    Ok((target, family))
+}
+
 #[async_trait::async_trait]
 impl EndpointExplorer for BmcEndpointExplorer {
     async fn load_sitewide_bmc_password(
@@ -1062,6 +1100,23 @@ impl EndpointExplorer for BmcEndpointExplorer {
             .resolve_redfish_vendor(bmc_ip_address, bmc_mac_address, expected, planned_root)
             .await?;
 
+        let managed = if vendor == RedfishVendor::Hpe
+            && interface.interface_type == model::machine_interface::InterfaceType::Bmc
+            && let Some(pool) = &self.database_connection
+            && let Some(host) = interface.machine_id.and_then(|id| id.try_into().ok())
+        {
+            Some(managed_boot_network(pool, host).await)
+        } else {
+            None
+        };
+        // Keep independent inventory on a database failure, but never report the
+        // discovered NIC as ready in place of the one the controller selected.
+        let (boot_interface, boot_address_family) = match &managed {
+            Some(Ok((target, family))) => (target.as_ref(), *family),
+            Some(Err(_)) => (None, IpAddressFamily::Ipv4),
+            None => (boot_interface, boot_address_family),
+        };
+
         tracing::debug!(
             target: "carbide_diagnostics::bmc_redfish_supported",
             %bmc_ip_address,
@@ -1074,7 +1129,7 @@ impl EndpointExplorer for BmcEndpointExplorer {
         // Case 1: Vault contains a path at "bmc/{bmc_mac_address}/root"
         // This machine has its BMC set to the carbide sitewide BMC root password.
         // Create the redfish client and generate the report.
-        let report = match self
+        let mut report = match self
             .root_credentials_for_probe(bmc_mac_address, planned_root)
             .await
         {
@@ -1178,6 +1233,18 @@ impl EndpointExplorer for BmcEndpointExplorer {
             }
         };
 
+        if let Some(Err(error)) = managed {
+            tracing::warn!(%bmc_ip_address, %error, "Could not read the managed host boot network");
+            let status = report
+                .machine_setup_status
+                .get_or_insert_with(Default::default);
+            status.is_done = false;
+            status.diffs.push(model::site_explorer::MachineSetupDiff {
+                key: "boot_network".into(),
+                expected: "provisioning network of the selected boot NIC".into(),
+                actual: "Boot network lookup failed".into(),
+            });
+        }
         Ok(report)
     }
 }
@@ -1858,6 +1925,155 @@ mod tests {
             Arc::new(TestCredentialManager::default()),
         ));
         BmcEndpointExplorer::new(bmc_client, None, instrumentation)
+    }
+
+    /// A pre-lease host can have an operator-selected NIC that is not the
+    /// discovered default. The probe must report the same IPv6 entry and
+    /// complete NIC selector the controller verifies.
+    #[sqlx_test]
+    async fn managed_hpe_probe_uses_the_selected_nic_and_its_network(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use bmc_mock::injection::{Action, Rule, Selector};
+        use bmc_mock::test_support::{host_router_with_auth, serve_https};
+        use model::machine_boot_interface::{BootInterfaceSelectionSource, MachineBootInterface};
+        use model::network_segment::NetworkSegmentType;
+        use model::predicted_machine_interface::NewPredictedMachineInterface;
+
+        let host: carbide_uuid::machine::MachineId =
+            model::test_support::machine_snapshot::host_machine_id().into();
+        let target = BootInterfaceTarget::Pair(MachineBootInterface {
+            mac_address: "02:00:00:00:00:02".parse()?,
+            interface_id: "OCP.Slot.10.Port.2".into(),
+        });
+        let mut txn = pool.txn_begin().await?;
+        sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+            .bind(host)
+            .execute(txn.as_mut())
+            .await?;
+        sqlx::query(
+            "WITH segment AS (INSERT INTO network_segments (name, version, network_segment_type)
+             VALUES ('host-boot', 'V1-T0', 'host_inband') RETURNING id)
+             INSERT INTO network_prefixes (segment_id, prefix) SELECT id, '2001:db8::/64'::cidr FROM segment",
+        ).execute(txn.as_mut()).await?;
+        db::predicted_machine_interface::create(
+            NewPredictedMachineInterface {
+                machine_id: &host,
+                mac_address: target.mac_address(),
+                expected_network_segment_type: NetworkSegmentType::HostInband,
+                boot_interface_id: None,
+                primary_interface: true,
+            },
+            txn.as_mut(),
+        )
+        .await?;
+        db::machine_desired_boot_interface::set(
+            txn.as_mut(),
+            &host.try_into()?,
+            &(&target).into(),
+            BootInterfaceSelectionSource::Operator,
+        )
+        .await?;
+        txn.commit().await?;
+
+        let (router, firmware) =
+            host_router_with_auth(bmc_mock::HardwareType::HpeProliantDl380aGen11);
+        firmware
+            .account_service_state
+            .change_factory_default_password("password");
+        for (path, patch) in [
+            (
+                "Systems/1",
+                serde_json::json!({"Boot":{"BootOrder":["Boot0000"]}}),
+            ),
+            (
+                "Systems/1/BootOptions/Boot0000",
+                serde_json::json!({"BootOptionEnabled":true,
+                "UefiDevicePath":"MAC(020000000002)/IPv6(::)/Uri()"}),
+            ),
+            (
+                "Systems/1/Bios",
+                serde_json::json!({"Attributes": {
+                "PrebootNetworkEnvPolicy":"Auto", "Ipv6ConfigPolicy":"Automatic"}}),
+            ),
+        ] {
+            firmware.injection.upsert(Rule {
+                id: path.into(),
+                selector: Selector::OdataId(format!("/redfish/v1/{path}")),
+                action: Action::JsonMerge(patch),
+                remaining: None,
+            });
+        }
+        let (server, _) = serve_https("managed-hpe-boot", router);
+        let sim = Arc::new(RedfishSim::default());
+        sim.set_service_root_vendor(Some("HPE".into()));
+        let meter = TestMeter::default();
+        let mut explorer =
+            explorer_with_redfish_sim(sim, carbide_instrument::Instrumentation::new(meter.meter()));
+        // Firmware is ready for the desired NIC, but the site's BIOS override
+        // prevents the controller from providing that policy through drivers.
+        let pool_for_drivers = Arc::new(NvRedfishClientPool::new(Arc::new(ArcSwap::new(
+            Arc::new(None),
+        ))));
+        let site = bmc_drivers::Rule::new(
+            "no-hpe-bios",
+            [bmc_platform::IdentityMatcher::vendor("HPE")],
+        )
+        .unsupported([bmc_platform::Capability::Bios]);
+        let connector = DriverConnector::new(
+            bmc_runtime::DriverPools {
+                routed: pool_for_drivers.clone(),
+                direct: pool_for_drivers,
+            },
+            Arc::new(TestCredentialManager::default()),
+            "site-explorer-test",
+            bmc_drivers::rules_with_overrides([site])?,
+            carbide_ipmi::test_support(),
+            carbide_instrument::Instrumentation::noop(),
+        )?;
+        Arc::get_mut(&mut explorer.bmc_client)
+            .expect("fixture owns the client")
+            .redfish_client
+            .driver_connector = Some(Arc::new(connector));
+        explorer.database_connection = Some(pool);
+        let mut bmc = MachineInterfaceSnapshot::mock_with_mac("02:00:00:ff:00:01".parse()?);
+        bmc.interface_type = model::machine_interface::InterfaceType::Bmc;
+        bmc.machine_id = Some(host);
+        explorer
+            .set_bmc_root_credentials(
+                bmc.mac_address,
+                &Credentials::new("root", "password"),
+                None,
+                None,
+            )
+            .await?;
+        let discovered = BootInterfaceTarget::MacOnly("02:00:00:00:00:01".parse()?);
+        let report = explorer
+            .explore_endpoint(
+                server.address,
+                &bmc,
+                None,
+                None,
+                Some(&discovered),
+                IpAddressFamily::Ipv4,
+                EndpointCredentials {
+                    planned_root: None,
+                    load_sitewide: Box::new(|| panic!("stored credentials")),
+                },
+            )
+            .await?;
+        let status = report.machine_setup_status.expect("HPE setup status");
+        assert_eq!(status.evaluated_boot_interface, Some((&target).into()));
+        assert!(!status.is_done);
+        assert_eq!(
+            status
+                .diffs
+                .iter()
+                .map(|diff| diff.key.as_str())
+                .collect::<Vec<_>>(),
+            ["bios_driver"]
+        );
+        Ok(())
     }
 
     #[sqlx_test]

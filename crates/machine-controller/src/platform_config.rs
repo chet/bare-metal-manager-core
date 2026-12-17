@@ -225,10 +225,20 @@ pub(crate) async fn in_effect(
             .await?
             .is_applied)
     };
-    Ok(unless_unsupported(secure_boot_disabled.await, true)?
-        && unless_unsupported(settings_applied.await, true)?
-        && unless_unsupported(console_enabled.await, true)?
-        && config.bios_result(bios_applied.await, true)?)
+    let other_settings = async {
+        Ok::<_, PlatformError>(
+            unless_unsupported(secure_boot_disabled.await, true)?
+                && unless_unsupported(settings_applied.await, true)?
+                && unless_unsupported(console_enabled.await, true)?,
+        )
+    };
+    if family == IpAddressFamily::Ipv6 {
+        // A console or secure-boot mismatch is not permission to apply the
+        // whole profile if iLO couldn't report the required BIOS settings.
+        let bios_ready = bios_applied.await?;
+        return Ok(other_settings.await? && bios_ready);
+    }
+    Ok(other_settings.await? && unless_unsupported(bios_applied.await, true)?)
 }
 
 /// Requests that the host boot first from `boot_interface`'s HTTP option for
@@ -448,13 +458,23 @@ mod tests {
                 .push((request.method().clone(), request.uri().path().to_string()));
             async move { request }
         }));
-        let (_server, bmc) = connect_drivers_mock("unsupported-boot-family", router, report).await;
+        // iLO's built-in drivers support IPv6. The site can select standard
+        // drivers instead: they're bound, but implement only the IPv4 contract.
+        let site = Rule::new("site-standard-boot", [IdentityMatcher::vendor("HPE")])
+            .standard([Capability::Bios, Capability::BootOrder]);
+        let (_server, bmc) = connect_drivers_mock_with_rules(
+            "unsupported-boot-family",
+            router,
+            report,
+            rules_with_overrides([site]).unwrap(),
+        )
+        .await;
         let BackendBmc::Drivers(native) = &bmc else {
             panic!("expected native connection")
         };
         assert_eq!(
             native.endpoint().selection().rule_for(Capability::Bios),
-            Some("hpe")
+            Some("site-standard-boot")
         );
         assert!(native.bios().is_ok() && native.boot_order().is_ok());
         let config = MachineStateHandlerSiteConfig::test_default();
@@ -494,8 +514,8 @@ mod tests {
     }
 
     /// The operation error doesn't say who disabled a capability. The same
-    /// connection exposes the deciding rule, unlike a bound iLO driver
-    /// rejecting an IPv6 request.
+    /// connection exposes the deciding rule, unlike a bound standard driver
+    /// that only implements IPv4.
     #[tokio::test]
     async fn site_disabled_boot_drivers_retain_the_deciding_rule() {
         let site = Rule::new("site-no-boot", [IdentityMatcher::vendor("HPE")])

@@ -29,7 +29,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DriverOutcome, FixedBiosSettings, IpAddressFamily, OpCx, PlatformError};
 
+/// Active BIOS settings iLO needs for IPv6 HTTP boot. Keep IPv4 DHCP
+/// available so a later return to IPv4 does not need another BIOS change.
+pub const HPE_IPV6_BOOT_POLICY: [(&str, &str); 4] = [
+    ("Dhcpv4", "Enabled"),
+    ("HttpSupport", "Auto"),
+    ("PrebootNetworkEnvPolicy", "Auto"),
+    ("Ipv6ConfigPolicy", "Automatic"),
+];
+
 /// The individual iLO System's persistent order and its optional write revision.
+#[derive(PartialEq, Eq)]
 pub struct HpeBootOrder {
     /// Raw `BootOptionReference` values in firmware priority order. `None`
     /// means BootOrder was absent or null; `Some([])` is an explicitly empty order.
@@ -64,6 +74,17 @@ impl HpeBootOrder {
 /// device path is authoritative because OCP labels can omit the NIC. Only an
 /// absent or empty path permits the HTTP/IPv4/colon-separated-MAC name fallback.
 pub fn hpe_http_boot_option_matches<B: Bmc>(option: &BootOption<B>, mac: MacAddress) -> bool {
+    hpe_http_boot_option_matches_for_family(option, mac, IpAddressFamily::Ipv4)
+}
+
+/// Whether iLO can select this HTTP boot option for the requested NIC and family.
+/// Every instance in a reported device path must match. Only when firmware
+/// omits the path may the display name identify the MAC and protocol instead.
+pub fn hpe_http_boot_option_matches_for_family<B: Bmc>(
+    option: &BootOption<B>,
+    mac: MacAddress,
+    family: IpAddressFamily,
+) -> bool {
     // iLO's order contains BootOptionReference, never the resource Id fallback.
     if option.enabled() == Some(false)
         || option
@@ -79,13 +100,15 @@ pub fn hpe_http_boot_option_matches<B: Bmc>(option: &BootOption<B>, mac: MacAddr
         .map(|path| *path.inner())
         .filter(|path| !path.is_empty())
     {
-        return matches_http_ipv4_device_path(path, mac);
+        return matches_http_device_path(path, mac, family);
     }
     let mac = mac.to_string();
     let name = option.display_name().map_or("", |name| *name.inner());
     let mut words = name.split(|c: char| !c.is_ascii_alphanumeric() && c != ':');
     words.clone().any(|word| word.eq_ignore_ascii_case("HTTP"))
-        && words.clone().any(|word| word.eq_ignore_ascii_case("IPv4"))
+        && words
+            .clone()
+            .any(|word| word.eq_ignore_ascii_case(uefi_ip_node(family)))
         && words.any(|word| word.eq_ignore_ascii_case(&mac))
 }
 
@@ -147,7 +170,20 @@ fn named_option<'a, B: Bmc>(
 /// an `IPv4(...)` node, an optional `Dns(...)` node, and a terminal `Uri(...)`
 /// node. Empty, malformed or nonmatching paths return `false`; option eligibility
 /// and display-name fallbacks remain the caller's policy.
-pub fn matches_http_ipv4_device_path(mut path: &str, mac: MacAddress) -> bool {
+pub fn matches_http_ipv4_device_path(path: &str, mac: MacAddress) -> bool {
+    matches_http_device_path(path, mac, IpAddressFamily::Ipv4)
+}
+
+fn uefi_ip_node(family: IpAddressFamily) -> &'static str {
+    match family {
+        IpAddressFamily::Ipv4 => "IPv4",
+        IpAddressFamily::Ipv6 => "IPv6",
+    }
+}
+
+/// Selecting a persistent reference selects all its fallback paths. A different
+/// MAC or IP family in even one instance makes the whole option unsuitable.
+fn matches_http_device_path(mut path: &str, mac: MacAddress, family: IpAddressFamily) -> bool {
     let expected_mac = mac.to_string().replace(':', "");
     let mut after_uri = false;
     loop {
@@ -181,7 +217,7 @@ pub fn matches_http_ipv4_device_path(mut path: &str, mac: MacAddress) -> bool {
             } else {
                 previous
             };
-            if !mac_matches || name != "Uri" || address != "IPv4" {
+            if !mac_matches || name != "Uri" || address != uefi_ip_node(family) {
                 return false;
             }
             if rest.is_empty() {
@@ -358,6 +394,13 @@ pub trait BootOrder<B: Bmc>: Send + Sync {
     /// its behavior. That driver returns `self` and implements each operation
     /// whose default calls [`Self::standard`].
     fn standard(&self) -> &dyn BootOrder<B>;
+
+    /// Whether this driver can configure and verify an IPv6 HTTP boot option.
+    /// A controller must check both this and the selected BIOS driver's
+    /// support before changing any platform setting for IPv6.
+    fn supports_ipv6_http_boot(&self) -> bool {
+        false
+    }
 
     /// The BIOS attributes this driver writes itself; the default is empty.
     fn reserved_bios_attributes(&self) -> FixedBiosSettings {

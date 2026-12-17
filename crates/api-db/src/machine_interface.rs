@@ -568,6 +568,48 @@ pub async fn find_by_mac_address(
     find_by(txn, ObjectColumnFilter::One(MacAddressColumn, &macaddr)).await
 }
 
+/// Selects the HTTP boot family from the host boot NIC's provisioning prefixes, not its leases.
+///
+/// Use the segment assigned to this machine and data MAC. Before DHCP assigns the NIC,
+/// its prediction identifies a segment type, not a particular relay. Select IPv6 only
+/// when at least one matching segment is live and every prefix that DHCP could serve is
+/// IPv6. A draining segment can rule out IPv6 but cannot establish it by itself.
+/// Missing or conflicting evidence keeps IPv4; a database failure is returned to the caller.
+pub async fn firmware_boot_family(
+    conn: impl DbReader<'_>,
+    machine_id: MachineId,
+    mac_address: MacAddress,
+) -> DatabaseResult<IpAddressFamily> {
+    // DHCP promotes a prediction to an assigned interface in one transaction. Read both
+    // in the same snapshot; a stale prediction must not override an actual MAC owner.
+    let query = "WITH assigned AS (
+        SELECT machine_id, interface_type, segment_id
+        FROM machine_interfaces
+        WHERE mac_address = $2 AND (machine_id IS NOT NULL OR switch_id IS NOT NULL OR power_shelf_id IS NOT NULL)
+    ), candidates AS (
+        SELECT ns.id, ns.deleted FROM network_segments ns
+        JOIN assigned ON assigned.segment_id = ns.id
+        WHERE assigned.machine_id = $1 AND assigned.interface_type = 'Data'
+        UNION ALL
+        SELECT ns.id, ns.deleted FROM network_segments ns
+        JOIN predicted_machine_interfaces p ON p.expected_network_segment_type = ns.network_segment_type
+        WHERE p.machine_id = $1 AND p.mac_address = $2 AND NOT EXISTS (SELECT 1 FROM assigned)
+    )
+    SELECT COALESCE(bool_or(c.deleted IS NULL) AND bool_and(family(np.prefix) = 6), false)
+    FROM candidates c JOIN network_prefixes np ON np.segment_id = c.id";
+    let ipv6_only = sqlx::query_scalar(query)
+        .bind(machine_id)
+        .bind(mac_address)
+        .fetch_one(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(if ipv6_only {
+        IpAddressFamily::Ipv6
+    } else {
+        IpAddressFamily::Ipv4
+    })
+}
+
 /// Lock a physical BMC's interface rows before coordinating its IP aliases.
 /// Callers retain these locks through the dependent preingestion or ingestion writes.
 pub async fn find_by_mac_address_for_update(

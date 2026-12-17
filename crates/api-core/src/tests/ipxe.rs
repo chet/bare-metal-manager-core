@@ -378,6 +378,7 @@ async fn test_pxe_host(pool: sqlx::PgPool) {
                     set_boot_order_jid: None,
                     set_boot_order_state: SetBootOrderState::SetBootOrder,
                     retry_count: 0,
+                    ilo_recovery: None,
                 },
             },
         },

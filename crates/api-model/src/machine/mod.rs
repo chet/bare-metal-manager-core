@@ -2110,6 +2110,10 @@ pub struct ReadyBootLockdownRecovery {
     /// Once full-policy recovery was needed, unsupported status is not success.
     #[serde(default)]
     pub full_policy_required: bool,
+    /// First unsuccessful final IPv6 inspection, after lockdown and DPU prerequisites.
+    /// Time spent waiting to reach firmware does not consume this read window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_inspection_started_at: Option<DateTime<Utc>>,
 }
 
 /// Persist progress between polls. An external effect can repeat if its state commit fails.
@@ -2834,12 +2838,12 @@ pub enum UefiSetupState {
     LockdownHost,
 }
 
-/// Tracks progress waiting for the Dell BIOS config job (from machine_setup PATCH) to complete
-/// before configuring boot order. Same pattern as SetBootOrderInfo / SetBootOrderState.
+/// Tracks BIOS configuration before the controller starts configuring boot order.
 ///
 /// `bios_job_id` is `Some` while polling a vendor BIOS job (e.g. Dell). `None` when the BMC
-/// returns no job, where the host restarts in `RebootHost`, and during `HandleBiosJobFailure`
-/// recovery from stuck PollingBiosSetup.
+/// returns no job. An acknowledged apply can advance to `RebootHost`; an uncertain
+/// iLO IPv6 BIOS operation first requires fresh readback. `HandleBiosJobFailure` can also
+/// have no job when recovering from stuck PollingBiosSetup.
 ///
 /// Derived ordering is used by enclosing reprovision states to report the least advanced DPU.
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, PartialOrd, Ord)]
@@ -2858,6 +2862,11 @@ pub struct BiosConfigInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, PartialOrd, Ord)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum BiosConfigState {
+    /// First uncertain read or apply. Unrelated prerequisite waits do not spend
+    /// the readback budget, and a failed read is not permission to reboot.
+    AwaitingIloIpv6BiosReadback {
+        started_at: DateTime<Utc>,
+    },
     WaitForBiosJobScheduled,
     RebootHost,
     WaitForBiosJobCompletion,
@@ -2879,6 +2888,26 @@ pub struct SetBootOrderInfo {
     /// for backwards compatibility.
     #[serde(default)]
     pub retry_count: u32,
+    /// iLO's synchronous write has no job to poll. Keep its discovery or
+    /// read-back window separate from the shared BIOS/post-reboot budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ilo_recovery: Option<IloBootOrderRecovery>,
+}
+
+/// Progress observing the persistent iLO order. A missing option or failed
+/// precondition read does not spend a write attempt. A lost response might
+/// have applied the write, so the controller reads the current order first.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, PartialOrd, Ord)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum IloBootOrderRecovery {
+    Discover {
+        started_at: DateTime<Utc>,
+        write_attempts: u64,
+    },
+    ReadBack {
+        attempted_at: DateTime<Utc>,
+        write_attempts: u64,
+    },
 }
 
 /// Variant order follows boot-order job progression for derived reprovision-state comparisons.
@@ -4910,6 +4939,7 @@ mod tests {
                     *recovery = Some(ReadyBootLockdownRecovery {
                         started_at: Utc::now(),
                         full_policy_required: strict,
+                        final_inspection_started_at: None,
                     });
                 }
                 _ => unreachable!(),

@@ -254,6 +254,18 @@ impl DriverConnector {
         })
     }
 
+    /// Checks the IPv6 HTTP boot capabilities that the site selects for this
+    /// inventory, without opening a connection or looking up credentials.
+    pub fn missing_ipv6_http_boot_driver(
+        &self,
+        report: &EndpointExplorationReport,
+    ) -> Result<Option<bmc_platform::Capability>, bmc_drivers::SelectError> {
+        let selection =
+            bmc_drivers::Drivers::select(&self.rules, &crate::platform_identity(report))?;
+        let drivers = bmc_drivers::SelectedDrivers::<RedfishBmc>::resolve(&selection.drivers);
+        Ok(crate::capabilities::missing_ipv6_http_boot_driver(&drivers))
+    }
+
     /// Connects to the BMC at `access`, selecting drivers for the identity
     /// `report` recorded and reaching IPMI at the port its first manager names.
     pub fn connect(

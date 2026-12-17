@@ -1552,6 +1552,32 @@ async fn test_ad_hoc_explore_uses_stored_boot_interface_target(
         );
     }
 
+    let probed_host = || {
+        env.endpoint_explorer
+            .explore_endpoint_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rfind(|call| call.ip_address == bmc_ip)
+            .expect("probe at the requested IP")
+            .bmc_machine_id
+    };
+    assert_eq!(
+        probed_host(),
+        Some(mh.host().id.into()),
+        "the stored BMC identifies the managed host"
+    );
+
+    // A caller-supplied MAC may identify a different BMC at the same address;
+    // it must not inherit the stored host's desired IPv6 policy.
+    env.api
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: bmc_ip.to_string(),
+            mac_address: Some("02:00:00:ff:ff:fe".into()),
+        }))
+        .await?;
+    assert_eq!(probed_host(), None);
+
     Ok(())
 }
 

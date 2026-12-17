@@ -1002,9 +1002,28 @@ pub(crate) async fn explore(
 ) -> Result<Response<::rpc::site_explorer::EndpointExplorationReport>, Status> {
     log_request_data(&request);
     let req = request.into_inner();
-    let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, &req).await?;
-
-    let machine_interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
+    let bmc_addr = resolve_bmc_address(&req.ip_address).await?;
+    let requested_mac = req
+        .mac_address
+        .as_deref()
+        .map(str::parse::<MacAddress>)
+        .transpose()
+        .map_err(CarbideError::from)?;
+    let stored = find_by_ip(&api.database_connection, bmc_addr.ip()).await?;
+    // Only the matching BMC row can identify the host whose boot policy this
+    // probe should check. A caller can also probe an unregistered MAC.
+    let machine_interface = match (requested_mac, stored) {
+        (Some(mac), Some(interface)) if interface.mac_address == mac => interface,
+        (Some(mac), _) => MachineInterfaceSnapshot::mock_with_mac(mac),
+        (None, Some(interface)) => interface,
+        (None, None) => {
+            return Err(CarbideError::InvalidArgument(format!(
+                "could not find a mac address for the specified IP: {bmc_addr}"
+            ))
+            .into());
+        }
+    };
+    let bmc_mac_address = machine_interface.mac_address;
 
     // TODO(chet): Track down Vinod's Jira to optimize code for
     // existing sites where there is no nvswitch or power shelf.
