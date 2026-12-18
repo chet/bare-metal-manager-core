@@ -49,15 +49,18 @@ static LOG_SETUP: Once = Once::new();
 /// passed by the caller because this setup is shared across binaries.
 pub fn init_logging(component: &str) -> eyre::Result<()> {
     LOG_SETUP.call_once(|| {
-        let log_events = carbide_instrument::LogEventsMetric::new(component.to_string());
-        let subscriber = tracing_subscriber::registry()
-            .with(log_events.layer().with_filter(base_env_filter()))
-            .with(stdout_layer(component).with_filter(base_env_filter()));
-        subscriber
+        logging_subscriber(component, base_env_filter())
             .try_init()
             .expect("tracing_subscriber setup failed");
     });
     Ok(())
+}
+
+fn logging_subscriber(component: &str, filter: EnvFilter) -> impl SubscriberInitExt {
+    tracing_subscriber::registry()
+        .with(carbide_instrument::LogEventsMetric::new(component))
+        .with(stdout_layer(component))
+        .with(filter)
 }
 
 // A logging subscriber for use on the current thread.
@@ -66,9 +69,9 @@ pub fn init_logging(component: &str) -> eyre::Result<()> {
 // Usage: `let guard = subscriber("nico-scout").set_default()`
 // Subscriber is unregistered when guard is dropped.
 pub fn subscriber(component: &str) -> impl SubscriberInitExt {
-    Box::new(
-        tracing_subscriber::registry().with(stdout_layer(component).with_filter(base_env_filter())),
-    )
+    tracing_subscriber::registry()
+        .with(stdout_layer(component))
+        .with(base_env_filter())
 }
 
 fn base_env_filter() -> EnvFilter {
@@ -93,4 +96,33 @@ where
     S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
 {
     logfmt::layer().with_event_fields([logfmt::EventField::with_default("component", component)])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn span_filter_skips_event_fields_outside_the_selected_span() {
+        let filter = EnvFilter::new("info,[command_span]=trace");
+        let _guard = logging_subscriber("test", filter).set_default();
+        let renders = Cell::new(0);
+        let emit = || {
+            tracing::trace!(
+                command = {
+                    renders.set(renders.get() + 1);
+                    "test command"
+                }
+            );
+        };
+
+        emit();
+        assert_eq!(renders.get(), 0);
+        tracing::info_span!("command_span", component = "network").in_scope(emit);
+        assert_eq!(renders.get(), 1);
+        emit();
+        assert_eq!(renders.get(), 1);
+    }
 }
